@@ -10,7 +10,10 @@ pnpm db:local   # 手元の D1 を更新する (初回と migrations/ の変更�
 pnpm dev        # http://localhost:8787
 ```
 
-`public/` は原稿で、配るのは `dist/site`。`pnpm dev` と `pnpm run deploy` は、はじめに `scripts/build.mjs` を走らせる。表紙の書体とCSSはHTMLに埋めこみ、あるあるの表示・投稿機能は的中時か共有された投稿を開いたときに読み込む。
+`public/` は原稿で、配るのは `dist/site`。
+`pnpm dev` と `pnpm run deploy` は、はじめに `scripts/build.mjs` を走らせる。
+表紙の書体とCSSはHTMLに埋めこみ、あるあるの表示や投稿に使うコードは的中時か共有された投稿を開いたときに読み込む。
+本体のJSと書体は内容に応じてURLを変え、再訪時にはブラウザのキャッシュを使う。
 
 サーバーなしで試すなら `pnpm single` で `dist/bukatsu-atemasu.html` を作り、そのまま開く (この版は記録を送らない)。
 
@@ -27,11 +30,13 @@ pnpm dev        # http://localhost:8787
 | --- | --- |
 | `public/` | 画面の原稿。`index.html`、`style.css`、`app.js` (画面と動き)、`engine.js` (推論)、`names.js` (打ちこまれた名前の照合)、`data.js` (部活と質問) |
 | `dist/site/` | 配るファイル。ビルドが作る (手で直さない) |
-| `src/worker.js`、`src/learned.js` | 記録・集計・部活名の照合と採用 |
+| `src/worker.js`、`src/learned.js` | 記録、集計、部活名の照合と採用 |
+| `src/catalog.js` | Workerで使う部名や質問IDの辞書。ビルド時に公開対象外の `dist/catalog.json` に書き出す |
+| `scripts/lib/post-styles.mjs` | 投稿の共有ページに埋め込むCSSと、その内容を許可するCSPのハッシュ |
 | `public/aruaru/`、`src/community.js` | あるあるの画面、API、共有ページ |
 | `src/metadata.js`、`public/sharing.js` | 検索・SNS用の見出しと共有操作 |
 | `public/analytics.js`、`src/analytics-worker.js` | GA4のイベント、遅延読み込み、計測の停止 |
-| `src/card.js` | 部活名と回答の並び、またはあるあるの本文からOG画像を作る |
+| `src/card.js`、`src/png.js` | 部活名と回答の並び、またはあるあるの本文からOG画像を作る |
 | `src/stamps.json` | 結果のOG画像に置く判子。`pnpm og` が作る |
 | `src/club-fonts.json` | 共有ページの赤ペンの1行に使う、部活ごとの書体。`pnpm fonts` が作る |
 | `scripts/` | ビルド、検査、撮影、計測、書体と共有画像の作成 |
@@ -70,7 +75,7 @@ pnpm dev        # http://localhost:8787
 1. 辞書で活動名を照合できたら、正解が1件でも届いた時点で次の集計に入れる。たとえば「物理部」は科学部などを参考にしつつ、独立した候補として実際の回答を学習する。
 2. 辞書にない名前は、公開に同意し、○か×で5問以上答えた回だけが対象。部・同好会などの表記をそろえ、字種・長さ・禁止語などを検査した名前を `suggested_name` に残す。異なる回答の並びが3件以上そろうと自動採用する。本人確認は行わない。
 
-自由入力の原文や未採用の名前は配信しない。以前に教わった部活を初期候補に加えるときは、旧IDと別名を `src/learned.js` で今の部活にまとめる。古い回答、取り違え、共有リンク、あるあるも引き継ぐ。版の切り替えから再集計までは、以前の集計から全体の成績だけを使う。
+自由入力の原文や未採用の名前は配信しない。以前に教わった部活を初期候補に加えるときは、`src/catalog.js` に旧IDと別名の対応を加える。古い回答、取り違え、共有リンク、あるあるも引き継ぐ。版の切り替えから再集計までは、以前の集計から全体の成績だけを使う。
 
 手元では `pnpm dev` 中に `curl http://localhost:8787/cdn-cgi/local/scheduled` で集計を実行できる。公開を止める部活は `community_clubs` の該当行を `enabled = 0` にする。行を残すことで同じ名前の再採用も止まる。照合辞書を変えたときは `TALLY_VERSION` を上げて集計し直す。
 
@@ -92,9 +97,16 @@ pnpm dev        # http://localhost:8787
 - 形式や検査の値が合わない符号のページはふつうの見出しで返し、画像は作らない。
 - 作り方は画面の JS に入っているので、読んだ人が別の結果のリンクを作ることまでは防げない。防ぐなら、Worker だけが持つ鍵で署名する (共有ボタンを出す前に通信が1回増える)。
 
-結果のOG画像は、Workerが部活名と実際の回答から1200×630pxのPNGを作り、同じ結果のリクエストにはキャッシュから返す。部活名は辞書または公開中の部活から取得する。後から覚えた部活も同じ形式で表示でき、部活ごとの画像の用意や再デプロイは不要。画像の生成に使う書体とWebAssemblyはゲームの画面では読み込まない。
+結果のOG画像は、Workerが部活名と実際の回答から1200×630pxのPNGを作り、同じ結果のリクエストにはキャッシュから返す。
+初期候補の部名や判子と「逃げ切った」の共通部分は、ビルド時に `dist/site/og/top/` に作る。
+Workerは実際の回答を描いた帯をつなぎ、PNGの圧縮に `nodejs_compat` の `node:zlib` を使う。
+後から覚えた部活は、公開状態を確認して初回に描くため、部名ごとの画像の用意や再デプロイは不要。
+画像の生成に使う書体とWebAssemblyはゲームの画面では読み込まない。
 
-あるあるのOG画像は `/aruaru/<投稿番号>/og.png?v=<版番号>`。公開中の部活名と本文を毎回確認し、最長100字の投稿を5行以内に収める。削除や非公開にすると、共有ページと画像はどちらも404を返す。SNS側に保存されたプレビューは残ることがある。
+あるあるのOG画像は `/aruaru/<投稿番号>/og.png?v=<版番号>`。
+初期候補の見出しだけをビルド時に用意し、公開中の部活名と本文を毎回確認して、最長100字の投稿を5行以内に収める。
+削除や非公開にすると、共有ページと画像はどちらも404を返す。
+SNS側に保存されたプレビューは残ることがある。
 
 結果とあるあるのOG画像は版番号を共有する。画像や配信ヘッダーを変更したときは `src/metadata.js` の `CARD.version` を上げる。
 
@@ -146,7 +158,10 @@ pnpm dev        # http://localhost:8787
 | `pnpm sim --order` | 質問の出る順が、遊ぶたびにどれだけ変わるかを出す |
 | `pnpm sim --talk <部活のid> [回数] --full` | 会話の例を読む (`--again` で、2回目に1回目の質問を渡す) |
 | `pnpm shots <出力先>` | 各画面を撮る |
-| `pnpm perf` | 遅い回線・遅い端末をまねて、表示と操作の速さを測る |
+| `pnpm perf --runs 5` | 表紙、共有ページ、最初のタップ、質問や判定までの時間をブラウザで測る |
+| `pnpm perf:worker --runs 31 --posts 5000` | ローカルでAPI、DBの往復数、集計、OG画像生成、推論を測る |
+
+[性能計測の条件と結果](docs/performance.md) に初回と繰り返しの測り方、比較時の注意点をまとめた。
 
 見た目・動き・文言の決まり (色は変数だけ、余白は4pxの倍数、動かしてよい性質、画面に説明の文を置かない、など) は `scripts/lint-design.mjs` が検査する。決まりは同じファイルの冒頭にある。
 
@@ -158,6 +173,9 @@ pnpm dev        # http://localhost:8787
 | トップのOG画像、判子、描画用の書体 | `pnpm og` (原稿は `scripts/og/template.html`、結果とあるあるのレイアウトは `src/card.js`) |
 | 質問の意味 | `public/data.js` の質問の id を変える (記録済みの答えと混ざらないようにする)。`DATA_VERSION` も上げる (記録に残るので、あとで版ごとに見分けられる) |
 | 質問を追加・変更・削除したとき | `scripts/fixtures/` の仮想回答にも反映する。全問回答の列は先頭行に書いた質問の id と対応する |
+
+初期候補の部名や `src/catalog.js` の活動名を変えたら、`pnpm fonts` の後に `pnpm og` で画像用の書体と文字一覧も更新する。
+投稿ページでは `public/style.css` のうち `game-only` のコメントで囲んだ部分を省き、残りと `public/aruaru/style.css` を使う。
 
 ## 公開する
 
@@ -180,3 +198,4 @@ pnpm dev        # http://localhost:8787
 Klee One、Zen Kurenaido、[Noto Emoji](https://github.com/google/fonts/tree/main/ofl/notoemoji) を使う (いずれも SIL Open Font License 1.1)。ライセンスの文面は `public/fonts/` にあり、切り出した書体の中にも著作権の表示とライセンスを残している。Noto Emoji は絵文字を含むあるあるのOG画像を作るときだけ使う。
 
 ゲーム画面には使う文字だけを切り出し、4つに分けて配る (`scripts/subset-fonts.mjs`)。表紙用の2つは HTML に埋めこむ。質問と結果に使う書体は、輪郭の座標を1emあたり Klee One は128、Zen Kurenaido は160に丸めて小さくしている。部活ごとのひとことに必要な文字は、1ファイル版の Zen Kurenaido にだけ追加する。
+初期候補の投稿を単独で開くページでは、見出し用に部名と「あるある」の文字を切り出した `klee-post.woff2` を使う。
