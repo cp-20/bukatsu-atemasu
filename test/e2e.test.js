@@ -1572,10 +1572,14 @@ e2e('あるあるが多くても上位の投稿からすぐ書き足せて、続
   }
   await thread.locator('.more').waitFor({ state: 'hidden', timeout: 5000 });
   assert.equal(new Set(await posts.allTextContents()).size, 15);
+  assert.equal(await thread.locator('article .remove').count(), 1, '自分の投稿だけに削除ボタンを出す');
+  assert.equal(await thread.locator('article:has(.remove) p').innerText(), text);
+  assert.deepEqual(await thread.locator('article .like span').allTextContents(), ['1', '1', ...Array(13).fill('0')]);
   assert.ok(await first.evaluate((p) => p.isConnected), '既に描いた投稿は、続きの読み込みで作り直さない');
   await first.evaluate((p) => p.closest('article').querySelector('.like').click());
   await thread.locator('article:first-child .like[aria-pressed="true"]').waitFor();
   assert.equal(await thread.locator('article:first-child .like').innerText(), '2');
+  assert.equal(await thread.locator('article .like[aria-pressed="true"]').count(), 1);
   assert.equal(await shareY(), initial, '投稿をすべて開いても、結果の共有は遠くならない');
 });
 

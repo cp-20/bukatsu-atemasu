@@ -92,16 +92,20 @@ export function mount(root, { pid, title, postId, sendLink, track }) {
     }
   }
 
+  // 投稿ごとにアイコンやボタンの HTML を解析せず、空の行を複製する。
+  const blank = document.createElement('article');
+  blank.innerHTML = `<p></p><div class="post-actions">
+    <button type="button" class="like">${heart}<span></span></button>
+    <button type="button" class="send"><span></span></button>
+  </div>`;
+
   function entry(post) {
-    const row = document.createElement('article');
+    const row = blank.cloneNode(true);
     row.dataset.id = post.id;
-    row.innerHTML = `<p></p><div class="post-actions">
-      <button type="button" class="like">${heart}<span></span></button>
-      <button type="button" class="send"><span></span></button>
-      ${post.mine ? '<button type="button" class="remove">削除</button>' : ''}
-    </div>`;
-    row.querySelector('p').textContent = post.text;
-    const [like, share, remove] = row.querySelectorAll('button');
+    row.firstElementChild.textContent = post.text;
+    const actions = row.lastElementChild;
+    if (post.mine) actions.insertAdjacentHTML('beforeend', '<button type="button" class="remove">削除</button>');
+    const [like, share, remove] = actions.children;
     const showLikes = () => {
       like.setAttribute('aria-pressed', String(post.liked));
       like.setAttribute('aria-label', `いいね${post.likes}件`);
