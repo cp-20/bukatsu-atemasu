@@ -1,0 +1,27 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "bukatsu-atemasu",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-01",
+  "build": {
+    "command": "node scripts/build.mjs",
+    "watch_dir": ["public", "scripts/lib/assets.mjs", "scripts/build.mjs"]
+  },
+  "assets": {
+    "directory": "./dist/site",
+    "binding": "ASSETS",
+    // 画面の HTML は Worker を通し、共有用の見出しと画像の指定を入れる。ほかのファイルはそのまま配る
+    "run_worker_first": ["/", "/r/*", "/card/*", "/api/*"]
+  },
+  // 公開先。cp20.dev のサブドメインに出す
+  "routes": [{ "pattern": "bukatsu.cp20.dev", "custom_domain": true }],
+  "workers_dev": false,
+  "d1_databases": [
+    { "binding": "DB", "database_name": "bukatsu-atemasu", "database_id": "4465abcf-0879-4623-935a-f7c864c6ce93", "migrations_dir": "migrations" }
+  ],
+  // 10分ごとに、記録を数え上げる
+  "triggers": { "crons": ["*/10 * * * *"] },
+  // POST /api/plays: 同じ送り元から1分に20回まで
+  "ratelimits": [{ "name": "PLAYS_LIMIT", "namespace_id": "2101", "simple": { "limit": 20, "period": 60 } }],
+  "observability": { "enabled": true }
+}

@@ -1,0 +1,89 @@
+// 共有リンクの符号。部活と答えの並びを、10字の英数字にまとめる (例: /r/3kZp9QaXb2)。
+// 画面 (リンクを作る・開いたリンクを読む) と Worker (見出しと画像を作る) の両方が使う。
+//
+// ねらいは2つ。リンクを見ただけでは部活も答えも読めないことと、字を書きかえたり当てずっぽうに作ったりしたリンクが、
+// まず通らないこと (検査の値が合わなければ読まない)。
+// 作り方はこのファイルにあるので、読んだ人が別の結果のリンクを作ることまでは防げない。防ぐには、Worker だけが持つ鍵での署名が要る。
+//
+// 出回ったリンクを読めなくしないために、ここの定数と並べ方は変えない (test/share.test.js が、決まった符号で確かめる)。
+
+/** 答えの並び。1 がはい、0 がいいえ、2 がわからない。5問から、追試を入れた18問まで。 */
+export const MARKS = /^[012]{5,18}$/;
+/** 符号の形。 */
+export const TOKEN = /^[0-9A-Za-z]{10}$/;
+
+const ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const HALF = 2 ** 29; // 符号は29ビットを2つ。62の5乗に収まる大きさ
+const POW = 3 ** 18; // 並びは、いちばん長い18問ぶんの3進数
+const LENGTHS = 14; // 5問から18問
+const KEYS = [0x2c1b3c6d, 0x297a2d39, 0x64a51f5b, 0x1b873593];
+
+/** 29ビットのかきまぜ。 */
+function mix(value, key) {
+  let h = Math.imul(value ^ key, 0x9e3779b1);
+  h ^= h >>> 15;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  return h >>> 3;
+}
+
+/** 部活の id から作る16ビットの番号。部活の並び順が変わっても、同じ id なら同じ番号になる。 */
+export function slugCode(slug) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < slug.length; i++) h = Math.imul(h ^ slug.charCodeAt(i), 0x01000193);
+  return ((h >>> 16) ^ h) & 0xffff;
+}
+
+const check = (high, low) => mix(high ^ mix(low, 0x7f4a7c15), 0x3243f6a8) & 0x1ff;
+
+function toText(half) {
+  let out = '';
+  for (let i = 0; i < 5; i++) {
+    out = ALPHABET[half % 62] + out;
+    half = Math.floor(half / 62);
+  }
+  return out;
+}
+
+function toNumber(text) {
+  let half = 0;
+  for (const ch of text) half = half * 62 + ALPHABET.indexOf(ch);
+  return half;
+}
+
+/** 部活 (か 'miss') と答えの並びを、符号にする。並びの形が合わなければ空文字。 */
+export function packShare(slug, marks) {
+  if (!MARKS.test(marks)) return '';
+  // (部活の番号, 長さ, 並び) を1つの数にする。2の49乗より小さい
+  const whole = (slugCode(slug) * LENGTHS + (marks.length - 5)) * POW + parseInt(marks, 3);
+  const high = Math.floor(whole / HALF);
+  let left = (check(high, whole % HALF) << 20) | high;
+  let right = whole % HALF;
+  // 左右を入れかえながら4回かきまぜる。1字ちがうだけの並びでも、まったく別の符号になる
+  for (const key of KEYS) [left, right] = [right, left ^ mix(right, key)];
+  return toText(left) + toText(right);
+}
+
+/** 符号を読む。slugs は、受けつける部活の id ('miss' を含む)。読めなければ null。 */
+export function unpackShare(token, slugs) {
+  if (!TOKEN.test(token)) return null;
+  let left = toNumber(token.slice(0, 5));
+  let right = toNumber(token.slice(5));
+  if (left >= HALF || right >= HALF) return null;
+  for (const key of KEYS.toReversed()) [left, right] = [right ^ mix(left, key), left];
+  const high = left & 0xfffff;
+  if (left >>> 20 !== check(high, right)) return null;
+  const whole = high * HALF + right;
+  const head = Math.floor(whole / POW);
+  const length = (head % LENGTHS) + 5;
+  const code = Math.floor(head / LENGTHS);
+  const value = whole % POW;
+  if (code > 0xffff || value >= 3 ** length) return null;
+  const slug = slugs.find((id) => slugCode(id) === code);
+  return slug ? { slug, marks: value.toString(3).padStart(length, '0') } : null;
+}
+
+/** /r/<key> の key を読む。部活の id ('miss' を含む) なら並びなしの結果、そうでなければ符号として読む。読めなければ null。 */
+export function readShare(key, slugs) {
+  return slugs.includes(key) ? { slug: key, marks: '' } : unpackShare(key, slugs);
+}

@@ -1,0 +1,25 @@
+{
+  "name": "bukatsu-atemasu",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.11.2",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "node --test \"test/*.test.js\"",
+    "lint": "node scripts/lint-design.mjs",
+    "check": "node scripts/lint-design.mjs && node --test \"test/*.test.js\"",
+    "sim": "node scripts/simulate.mjs",
+    "fonts": "node scripts/subset-fonts.mjs",
+    "og": "node scripts/make-og.mjs",
+    "shots": "node scripts/shots.mjs",
+    "single": "node scripts/build-single.mjs",
+    "perf": "node scripts/perf.mjs",
+    "db:local": "wrangler d1 migrations apply bukatsu-atemasu --local",
+    "deploy": "pnpm run check && wrangler deploy"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.1",
+    "wrangler": "^4.176.0"
+  }
+}

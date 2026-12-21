@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>中学の部活、当てます</title>
+<meta name="description" content="質問に ○ × で答えるだけで、中学のときの部活を言い当てます。校名も名前も聞きません。">
+<meta name="theme-color" content="#f3eee1">
+<meta name="format-detection" content="telephone=no">
+<!--og-->
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="中学の部活、当てます">
+<meta property="og:title" content="中学の部活、当てます">
+<meta property="og:description" content="質問に ○ × で答えるだけで、中学のときの部活を言い当てます">
+<meta property="og:image" content="/og/default.png">
+<meta name="twitter:card" content="summary_large_image">
+<!--/og-->
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="modulepreload" href="/app.js">
+<link rel="preload" href="/fonts/klee-cover.woff2?v=d3d7cb34" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/kurenaido-cover.woff2?v=0cd2e420" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+<link rel="preload" href="/fonts/klee.woff2?v=77df7f6f" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/kurenaido.woff2?v=1cf37953" as="font" type="font/woff2" crossorigin>
+<script>
+{
+  // 表紙はすぐに読む。質問の書体は、本体のダウンロードを先に進めてから最初の描画に合わせて読む。
+  for (const font of document.fonts) {
+    if (font.display === 'block') font.load().catch(() => {});
+    else if (font.family.replace(/["']/g, '') === 'Klee One Text') requestAnimationFrame(() => font.load().catch(() => {}));
+  }
+
+  // モジュールは DOMContentLoaded の前にボタンをつなぐ。それまでの最初のタップだけを渡す。
+  let pressed;
+  function remember(event) {
+    if (document.documentElement.hasAttribute('data-busy')) return;
+    if (event.target.id === 'start' || event.target.id === 'about-open') pressed ??= event.target;
+  }
+  document.addEventListener('click', remember);
+  document.addEventListener('DOMContentLoaded', () => {
+    document.removeEventListener('click', remember);
+    pressed?.click();
+  });
+}
+</script>
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+
+<svg class="defs" width="0" height="0" aria-hidden="true" focusable="false">
+  <defs>
+    <!-- 赤ペンで書く ○ × △。pathLength を1にして、線を引く動きを stroke-dashoffset だけで出す -->
+    <symbol id="m-yes" viewBox="0 0 48 48"><path pathLength="1" d="M23 41.5C13 41.8 6.2 33.5 6.6 23.6 7 13.5 14.5 6.4 24.6 6.6 34.6 6.8 41.8 14.4 41.4 24.4 41 34.2 33.2 41.6 23.6 41.2 21.5 41.1 19.8 40.6 18.4 39.9"/></symbol>
+    <symbol id="m-no" viewBox="0 0 48 48"><path pathLength="1" d="M36.5 10.5C30 17 18 30 10.5 38.2M11 10C18 17.5 30.5 30.5 37.5 37.8"/></symbol>
+    <symbol id="m-unk" viewBox="0 0 48 48"><path pathLength="1" d="M24.6 7.2C19 17.5 12.8 28.6 7.4 38.6 18.5 38.2 30 38.4 41.2 38.2 35.4 28 29.6 17.4 23.4 6.4"/></symbol>
+    <!-- 用紙に刷ってある ○ × △ -->
+    <symbol id="p-yes" viewBox="0 0 48 48"><circle cx="24" cy="24" r="17"/></symbol>
+    <symbol id="p-no" viewBox="0 0 48 48"><path d="M10.5 10.5 37.5 37.5M37.5 10.5 10.5 37.5"/></symbol>
+    <symbol id="p-unk" viewBox="0 0 48 48"><path d="M24 7.5 41 38H7Z"/></symbol>
+    <!-- 判子の朱肉のかすれ -->
+    <filter id="ink" x="-5%" y="-5%" width="110%" height="110%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.62" numOctaves="2" seed="11" result="n"/>
+      <feColorMatrix in="n" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  -7 0 0 0 5.1" result="m"/>
+      <feComposite in="SourceGraphic" in2="m" operator="in"/>
+    </filter>
+  </defs>
+</svg>
+
+<div class="desk">
+<main class="sheet" id="sheet" data-screen="start">
+
+  <header class="head">
+    <span class="head-name"><span class="on-start">部活動調査票</span><span class="off-start">中学の部活、当てます</span></span>
+    <time class="head-date" id="date"></time>
+  </header>
+
+  <!-- 表紙 -->
+  <section class="screen cover" data-name="cover">
+    <h1 class="title"><span>中学の部活、</span><span>当てます</span></h1>
+    <p class="from" id="from" hidden></p>
+
+    <!-- 飾りの解答欄。質問と同じ15問ぶんのますに、赤ペンの ○ × △ が書きこまれ、最後に見本の判子が押される (app.js)。番号は CSS が振る -->
+    <div class="sample" aria-hidden="true">
+      <ol class="sample-cells" id="sample">
+        <li></li><li></li><li></li><li></li><li></li>
+        <li></li><li></li><li></li><li></li><li></li>
+        <li></li><li></li><li></li><li></li><li></li>
+      </ol>
+      <svg class="sample-stamp" id="sample-stamp" viewBox="0 0 120 64" hidden>
+        <g filter="url(#ink)">
+          <rect x="3" y="3" width="114" height="58" rx="5" fill="none" stroke="currentColor" stroke-width="4"/>
+          <rect x="9" y="9" width="102" height="46" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+          <text class="sample-word" x="61" y="44" text-anchor="middle">見本</text>
+        </g>
+      </svg>
+    </div>
+
+    <div class="foot">
+      <button class="btn btn-primary" id="start" type="button">はじめる</button>
+      <p class="crowd" id="crowd" hidden></p>
+      <button class="textlink center" id="about-open" type="button">このゲームについて</button>
+      <noscript><p class="crowd">JavaScript を有効にすると遊べます</p></noscript>
+    </div>
+  </section>
+
+  <!-- 問題と判定。解答欄と ○ × は、最後まで同じ場所にある -->
+  <section class="screen exam" data-name="exam" hidden>
+    <ol class="cells" id="cells" aria-label="これまでの答え"></ol>
+
+    <div class="stage">
+      <div class="q" id="q">
+        <p class="qno" id="qno"></p>
+        <h2 class="qtext" id="qtext" aria-live="polite"></h2>
+      </div>
+
+      <div class="say" id="say" aria-live="polite" hidden>
+        <ul class="wrong" id="wrong" aria-label="外れた予想"></ul>
+        <p class="say-line" id="say-pre"></p>
+        <div class="guessline" id="guessline">
+          <p class="guess" id="guess">
+            <span class="guess-text" id="guess-text"></span>
+            <svg class="pen underline" viewBox="0 0 200 12" preserveAspectRatio="none" aria-hidden="true"><path pathLength="1" d="M3 7C40 3.5 90 9.5 140 6 162 4.5 182 6.5 197 5"/></svg>
+            <svg class="pen strike" viewBox="0 0 200 40" preserveAspectRatio="none" aria-hidden="true"><path pathLength="1" d="M4 17C60 12 130 20 196 13M5 27C70 22 128 30 195 24"/></svg>
+          </p>
+        </div>
+        <p class="say-line" id="say-post"></p>
+        <div class="stamp" id="stamp" hidden>
+          <svg viewBox="0 0 100 100" role="img" aria-labelledby="stamp-label">
+            <title id="stamp-label"></title>
+            <g filter="url(#ink)">
+              <circle cx="50" cy="50" r="45" fill="none" stroke="currentColor" stroke-width="4"/>
+              <circle cx="50" cy="50" r="38.5" fill="none" stroke="currentColor" stroke-width="1.2"/>
+              <text id="stamp-a" x="50" y="46" text-anchor="middle"></text>
+              <text id="stamp-b" x="50" y="80" text-anchor="middle"></text>
+            </g>
+          </svg>
+        </div>
+      </div>
+
+      <div class="teach" id="teach" hidden>
+        <div class="chips" id="chips" role="group" aria-label="正解の部活"></div>
+        <form class="other" id="other">
+          <input id="other-input" name="club" type="text" maxlength="16" autocomplete="off" enterkeyhint="done" placeholder="部活の名前" aria-label="部活の名前">
+          <button class="btn btn-primary" type="submit">決定</button>
+        </form>
+        <button class="textlink" id="skip" type="button">答えずに終わる</button>
+      </div>
+
+      <div class="report" id="report" hidden>
+        <section id="clinch-box">
+          <h3 class="label" id="clinch-label">決め手</h3>
+          <ul class="clinch" id="clinch"></ul>
+        </section>
+        <p class="memo" id="memo"></p>
+      </div>
+    </div>
+
+    <div class="controls" id="controls">
+      <div class="answers">
+        <button class="ans" type="button" data-a="1">
+          <span class="mark" aria-hidden="true"><svg class="print" viewBox="0 0 48 48"><use href="#p-yes"/></svg><svg class="pen" viewBox="0 0 48 48"><use href="#m-yes"/></svg></span>
+          <span class="ans-name">はい</span>
+        </button>
+        <button class="ans" type="button" data-a="0">
+          <span class="mark" aria-hidden="true"><svg class="print" viewBox="0 0 48 48"><use href="#p-no"/></svg><svg class="pen" viewBox="0 0 48 48"><use href="#m-no"/></svg></span>
+          <span class="ans-name">いいえ</span>
+        </button>
+      </div>
+      <div class="minor" id="minor">
+        <button class="textlink" id="back" type="button" disabled>ひとつ戻る</button>
+        <button class="ans ans-small" type="button" data-a="-1">
+          <span class="mark" aria-hidden="true"><svg class="print" viewBox="0 0 48 48"><use href="#p-unk"/></svg><svg class="pen" viewBox="0 0 48 48"><use href="#m-unk"/></svg></span>
+          <span class="ans-name">わからない</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="finish" id="finish" hidden>
+      <p class="stats" id="stats" hidden></p>
+      <div class="actions">
+        <a class="btn btn-primary" id="share" target="_blank" rel="noopener">Xで共有</a>
+        <button class="btn" id="again" type="button">もう一度</button>
+      </div>
+    </div>
+  </section>
+
+</main>
+</div>
+
+<dialog class="about" id="about" aria-labelledby="about-title">
+  <h2 class="about-title" id="about-title">このゲームについて</h2>
+  <h3 class="label">記録するもの</h3>
+  <ul class="about-items">
+    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#p-yes"/></svg>質問への答え</li>
+    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#p-yes"/></svg>判定した部活</li>
+    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#p-yes"/></svg>教えてもらった正解</li>
+  </ul>
+  <h3 class="label">記録しないもの</h3>
+  <ul class="about-items">
+    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#p-no"/></svg>名前</li>
+    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#p-no"/></svg>学校名</li>
+    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#p-no"/></svg>位置情報</li>
+  </ul>
+  <h3 class="label">使いみち</h3>
+  <p class="about-use">次の人の判定を当たりやすくする</p>
+  <form method="dialog"><button class="btn" type="submit">閉じる</button></form>
+</dialog>
+
+</body>
+</html>

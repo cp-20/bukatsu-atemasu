@@ -1,0 +1,1122 @@
+/*
+ * 中学の部活、当てます
+ *
+ * 見た目の決まり (scripts/lint-design.mjs が検査する):
+ * - 色は :root の変数だけを使う。紙の色の濃淡と、赤ペンの赤1色
+ * - 余白と大きさは 4px の倍数 (罫線の太さと 2px の微調整は別)
+ * - 太さは 400 / 500 / 600
+ * - 刷ってある文字は教科書体、手で書いたものは赤、細かい注記は端末のゴシック
+ * - 使い方の説明を画面に書かない。形と記号で伝わるようにする
+ * - 動かすのは transform / opacity / 線の出かた / 色だけ (レイアウトを動かさない)。
+ *   緩急は --ease (出る・止まる) と --ease-pen (ペンで書く) の2本。くり返す動きは使わない。
+ *   出入りと判子の動きは app.js が付ける
+ */
+
+@font-face {
+  font-family: 'Klee One Text';
+  src: url('/fonts/klee.woff2?v=77df7f6f') format('woff2');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Zen Kurenaido';
+  src: url('/fonts/kurenaido.woff2?v=1cf37953') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* 表紙の文字を先に読む。文字の範囲と URL は pnpm fonts が更新する。 */
+@font-face {
+  font-family: 'Klee One';
+  src: url('/fonts/klee-cover.woff2?v=d3d7cb34') format('woff2');
+  font-weight: 600;
+  font-display: block;
+  unicode-range: U+3001,U+3058,U+3059,U+3066,U+306e,U+306f,U+307e,U+3081,U+308b,U+4e2d,U+4ed6,U+52d5,U+5b66,U+5f53,U+6642,U+672c,U+67fb,U+6d3b,U+73fe,U+7968,U+898b,U+8abf,U+9053,U+90e8;
+}
+
+@font-face {
+  font-family: 'Zen Kurenaido';
+  src: url('/fonts/kurenaido-cover.woff2?v=0cd2e420') format('woff2');
+  font-weight: 400;
+  font-display: block;
+  unicode-range: U+3001,U+3057,U+305b,U+305f,U+3063,U+3066,U+3067,U+306b,U+306f,U+307e,U+3092,U+3093,U+30af,U+30ea,U+30f3,U+4eba,U+4ed6,U+52dd,U+6765,U+7528,U+8cbc,U+9053;
+}
+
+:root {
+  color-scheme: light;
+
+  --paper: #f3eee1;
+  --paper-up: #faf7ee;
+  --paper-down: #e8e2d1;
+  --desk: #d9d2c0;
+  --ink: #23201b;
+  --ink-soft: #3a352d;
+  --ink-2: #5a5246;
+  --ink-3: #6f6658;
+  --rule: rgb(35 32 27 / 0.16);
+  --rule-2: rgb(35 32 27 / 0.34);
+  --red: #c7281e;
+
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-pen: cubic-bezier(0.65, 0, 0.35, 1);
+
+  --print: 'Klee One', 'Klee', 'YuKyokasho', 'UD Digi Kyokasho N-R', 'Hiragino Mincho ProN', 'Yu Mincho', serif;
+  --print-text: 'Klee One Text', var(--print);
+  --hand: 'Zen Kurenaido', 'Klee One', 'Klee', cursive;
+  --ui: -apple-system, BlinkMacSystemFont, 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', 'Yu Gothic UI', Meiryo, sans-serif;
+}
+
+/* 表紙と同じ字も、質問や判定では前後の字と組にして字間を調整する。 */
+.exam,
+.about {
+  --print: var(--print-text);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--desk);
+  color: var(--ink);
+  font-family: var(--ui);
+  font-size: 15px;
+  font-weight: 400;
+  line-height: 24px;
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior-y: none;
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+button,
+a {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.defs {
+  position: absolute;
+}
+
+/* 文節のまとまり。語の途中で折り返さない */
+.ph {
+  display: inline-block;
+}
+
+/* 出番が来るまで、場所だけ取って見せない */
+.unseen {
+  visibility: hidden;
+}
+
+/* 撮影とテストのとき (?still) は、動きを止める */
+.still *,
+.still *::before,
+.still *::after {
+  transition: none !important;
+}
+
+/* ---- 用紙 ---- */
+
+.desk {
+  display: flex;
+  justify-content: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+.sheet {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 440px;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  /* わら半紙の粒。細かいざらつきを、紙の色の上に薄く重ねる */
+  background: var(--paper) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='g' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.3' numOctaves='2' seed='7' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0.14 0 0 0 0 0.125 0 0 0 0 0.105 1.4 0 0 0 -0.6'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23g)' opacity='0.2'/%3E%3C/svg%3E");
+  /* 中の要素が、用紙の幅を cqw で参照できるようにする */
+  container-type: inline-size;
+}
+
+@media (min-width: 560px) and (min-height: 720px) {
+  .desk {
+    align-items: center;
+    padding: 32px 0;
+  }
+
+  .sheet {
+    height: min(820px, calc(100dvh - 64px));
+    min-height: 0;
+    overflow: hidden auto;
+    border-radius: 2px;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.05), 0 8px 24px rgb(0 0 0 / 0.06);
+  }
+}
+
+/* 見出しの下の、太い線と細い線の組 (子持ち罫) */
+.head {
+  position: relative;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex: none;
+  margin: 0 24px;
+  padding: 16px 0 8px;
+  border-bottom: 2px solid var(--ink);
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.head::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: -5px; /* lint-ok: 太い線 2px + すきま 2px + 細い線 1px */
+  left: 0;
+  border-bottom: 1px solid var(--ink);
+}
+
+.head-name {
+  color: var(--ink);
+  font-family: var(--print);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.sheet[data-screen='start'] .off-start,
+.sheet:not([data-screen='start']) .on-start {
+  display: none;
+}
+
+.screen {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0 24px 24px;
+}
+
+/* ---- 赤ペン ---- */
+
+/* 線は pathLength を1にしてある。stroke-dashoffset を 1 → 0 にすると、書き順どおりに線が出る */
+.pen {
+  overflow: visible;
+  fill: none;
+  stroke: var(--red);
+  stroke-width: 4.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  opacity: 0;
+  /* 消すときは、うすくしてから線を戻す */
+  transition: opacity 140ms var(--ease), stroke-dashoffset 0s 140ms;
+}
+
+.pen.on {
+  stroke-dashoffset: 0;
+  opacity: 1;
+  transition: stroke-dashoffset 200ms var(--ease-pen), opacity 0s;
+}
+
+.pen.still {
+  transition: none;
+}
+
+.print {
+  overflow: visible;
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 2;
+  opacity: 0.5;
+}
+
+/* ---- ボタン ---- */
+
+/* 押した瞬間に沈み、離すとゆっくり戻る */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 56px;
+  padding: 0 20px;
+  border: 1px solid var(--rule-2);
+  border-radius: 8px;
+  background: var(--paper-up);
+  color: var(--ink);
+  font-family: var(--print);
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.04em;
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 180ms var(--ease), transform 180ms var(--ease);
+}
+
+.btn:active {
+  background: var(--paper-down);
+  transform: scale(0.97);
+  transition-duration: 60ms;
+}
+
+.btn-primary {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--paper-up);
+}
+
+.btn-primary:active {
+  background: var(--ink-soft);
+}
+
+@media (hover: hover) {
+  .btn:hover {
+    background: var(--paper-down);
+  }
+
+  .btn-primary:hover {
+    background: var(--ink-soft);
+  }
+}
+
+.textlink {
+  align-self: flex-start;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 20px;
+  text-decoration: underline;
+  text-decoration-color: var(--rule-2);
+  text-underline-offset: 4px;
+  cursor: pointer;
+  transition: opacity 180ms var(--ease);
+}
+
+.textlink:active {
+  opacity: 0.5;
+  transition-duration: 60ms;
+}
+
+.textlink.center {
+  align-self: center;
+  justify-self: center;
+}
+
+.textlink:disabled {
+  visibility: hidden;
+}
+
+.label {
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  letter-spacing: 0.04em;
+}
+
+/* ---- 表紙 ---- */
+
+.title {
+  margin: 56px 0 0;
+  font-family: var(--print);
+  font-size: 44px;
+  font-weight: 600;
+  line-height: 56px;
+  letter-spacing: 0.02em;
+}
+
+.title span {
+  display: block;
+}
+
+@container (max-width: 359px) {
+  .title {
+    font-size: 40px;
+    line-height: 52px;
+  }
+}
+
+/* 飾りの解答欄。質問の数と同じ15ます。赤ペンの印と見本の判子は app.js が付ける */
+.sample {
+  position: relative;
+  flex: none;
+  margin: 40px 0 0;
+}
+
+.sample-cells {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  margin: 0;
+  padding: 0;
+  /* 線が重なると濃さがそろわないので、外枠は上と左、ますは右と下だけを引く */
+  border: solid var(--rule-2);
+  border-width: 1px 0 0 1px;
+  list-style: none;
+  counter-reset: cell;
+}
+
+.sample-cells li {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 64px;
+  border: solid var(--rule-2);
+  border-width: 0 1px 1px 0;
+  counter-increment: cell;
+}
+
+.sample-cells li::before {
+  content: counter(cell);
+  position: absolute;
+  top: 4px;
+  left: 8px;
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sample-cells svg {
+  width: 32px;
+  height: 32px;
+  margin-top: 8px;
+}
+
+/* 手で書いた印は、大きさも傾きもそろわない */
+.sample-cells li:nth-child(3n + 1) svg {
+  rotate: -6deg;
+  translate: -1px 1px;
+}
+
+.sample-cells li:nth-child(4n + 2) svg {
+  rotate: 5deg;
+  scale: 0.92;
+}
+
+.sample-cells li:nth-child(5n + 3) svg {
+  rotate: 9deg;
+  translate: 2px -1px;
+  scale: 1.06;
+}
+
+.sample-stamp {
+  position: absolute;
+  right: -4px;
+  bottom: -36px;
+  width: 112px;
+  height: 60px;
+  color: var(--red);
+  mix-blend-mode: multiply;
+  transform: rotate(-7deg);
+}
+
+.sample-stamp text {
+  fill: currentColor;
+  font-family: var(--print);
+  font-size: 34px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+}
+
+/* 高い画面では、ますを大きくして空きを埋める。低い画面では、ボタンを押し出さないように段を減らす */
+@media (min-height: 780px) {
+  .sample-cells li {
+    height: 72px;
+  }
+}
+
+
+/* 貼った人が追試まで進んでいると4段になる。4段目は、高い画面でだけ見せる */
+@media (max-height: 779px) {
+  .sample-cells li:nth-child(n + 16) {
+    display: none;
+  }
+}
+
+@media (max-height: 679px) {
+  .sample-cells li:nth-child(n + 11) {
+    display: none;
+  }
+}
+
+@media (max-height: 599px) {
+  .sample-cells li:nth-child(n + 6) {
+    display: none;
+  }
+}
+
+@media (max-height: 479px) {
+  .sample {
+    display: none;
+  }
+}
+
+/* 共有されたリンクから来たとき。貼った人の結果を、赤ペンで書きそえる */
+.from {
+  align-self: flex-start;
+  margin: 16px 0 0;
+  color: var(--red);
+  font-family: var(--hand);
+  font-size: 17px;
+  line-height: 24px;
+  transform: rotate(-1.5deg);
+  transform-origin: left center;
+  -webkit-text-stroke: 0.4px var(--red);
+}
+
+.foot {
+  display: grid;
+  gap: 12px;
+  margin-top: auto;
+  padding-top: 32px;
+}
+
+.foot .textlink {
+  margin: -8px 0 -12px;
+}
+
+.crowd {
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 12px;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- 解答欄 ---- */
+
+/* 答えるたびに、ますが1つ増える。判定と結果のあいだも、同じ場所に残る */
+.cells {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  min-height: 28px;
+  margin: 24px 0 0;
+  padding: 0 0 1px 1px;
+  list-style: none;
+}
+
+.cells li {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin: 0 0 -1px -1px;
+  border: 1px solid var(--rule-2);
+}
+
+.cells svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 6;
+}
+
+/* ---- 質問 ---- */
+
+.stage {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.q {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: center;
+  padding: 16px 0 24px;
+}
+
+.qno {
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 13px;
+  line-height: 20px;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+}
+
+.qno b {
+  margin-right: 8px;
+  color: var(--red);
+  font-weight: 500;
+}
+
+.qtext {
+  min-height: 108px;
+  margin: 8px 0 0;
+  font-family: var(--print);
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 36px;
+  letter-spacing: 0.02em;
+}
+
+/* ---- ○ × ---- */
+
+.controls {
+  flex: none;
+}
+
+.answers {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+/* 記号の下に、答えの名前を刷る。△ は、名前がないと意味が決まらない */
+.ans {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 112px;
+  padding: 0;
+  border: 1px solid var(--rule-2);
+  border-radius: 12px;
+  background: var(--paper-up);
+  color: var(--ink-2);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 180ms var(--ease), transform 180ms var(--ease), opacity 180ms var(--ease);
+}
+
+.ans:active {
+  background: var(--paper-down);
+  transform: scale(0.96);
+  transition-duration: 60ms;
+}
+
+@media (hover: hover) {
+  .ans:hover {
+    background: var(--paper-down);
+  }
+}
+
+.mark {
+  position: relative;
+  display: block;
+  flex: none;
+  width: 56px;
+  height: 56px;
+}
+
+.ans-name {
+  margin-right: -0.08em; /* 字間のぶんだけ左に寄るのを戻す */
+  font-family: var(--print);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  letter-spacing: 0.08em;
+}
+
+.mark svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* △ は小さく、戻るといっしょに下の段へ */
+.minor {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 44px;
+  margin-top: 8px;
+}
+
+.ans-small {
+  flex-direction: row;
+  gap: 8px;
+  height: 44px;
+  padding: 0 16px 0 12px;
+  border-radius: 8px;
+}
+
+.ans-small .ans-name {
+  font-size: 13px;
+}
+
+.ans-small .mark {
+  width: 20px;
+  height: 20px;
+}
+
+.ans-small .pen {
+  stroke-width: 6;
+}
+
+.ans-small .print {
+  stroke-width: 3.5;
+}
+
+/* 判定に答えるときは ○ と × だけ。場所は動かさない */
+.controls.two .minor {
+  visibility: hidden;
+}
+
+/* 選んだ答えだけを残し、ほかは引っこめる */
+.controls.has-on .ans:not(.is-on) {
+  opacity: 0.35;
+}
+
+.ans.is-on {
+  background: var(--paper-up);
+}
+
+.ans.is-on .pen {
+  stroke-dashoffset: 0;
+  opacity: 1;
+  transition: stroke-dashoffset 200ms var(--ease-pen), opacity 0s;
+}
+
+/* ---- 判定 ---- */
+
+.say {
+  position: relative;
+  flex: none;
+  min-height: 132px;
+  margin-top: 32px;
+}
+
+.say-line {
+  min-height: 28px;
+  margin: 0;
+  font-family: var(--print);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 28px;
+  letter-spacing: 0.02em;
+}
+
+.guessline {
+  position: relative;
+  min-height: 80px;
+  padding: 4px 0;
+}
+
+/* 正解を聞いているあいだの、書きこむ前の空欄 */
+.guessline.blank::after {
+  content: '';
+  position: absolute;
+  bottom: 12px;
+  left: 0;
+  width: calc(100cqw - 168px);
+  border-bottom: 1px solid var(--rule-2);
+}
+
+.guess {
+  position: relative;
+  display: inline-block;
+  margin: 0;
+  /* 名前に使える幅。用紙の幅から、左右の余白と右の判子のぶんを引く */
+  --room: calc(100cqw - 144px);
+  color: var(--red);
+  font-family: var(--hand);
+  font-size: min(56px, var(--room) / 4);
+  line-height: 72px;
+  white-space: nowrap;
+  -webkit-text-stroke: 1px var(--red);
+}
+
+.guess-text {
+  display: inline-block;
+  transition: opacity 200ms var(--ease);
+}
+
+/* 長い名前は小さくして、右の判子と重ならないようにする。狭い画面では幅に合わせて縮める */
+.guess[data-len='5'] {
+  font-size: min(44px, var(--room) / 5);
+  -webkit-text-stroke-width: 0.8px;
+}
+
+.guess[data-len='6'] {
+  font-size: min(40px, var(--room) / 6);
+  -webkit-text-stroke-width: 0.8px;
+}
+
+.guess[data-len='7'] {
+  font-size: min(36px, var(--room) / 7);
+  -webkit-text-stroke-width: 0.7px;
+}
+
+/* 正解を教えてもらったとき。手書きではなく、刷った文字で出す */
+.guess.truth {
+  color: var(--ink);
+  font-family: var(--print);
+  font-size: min(48px, var(--room) / 4);
+  font-weight: 600;
+  -webkit-text-stroke-width: 0;
+}
+
+.guess.truth[data-len='5'] {
+  font-size: min(44px, var(--room) / 5);
+}
+
+.guess.truth[data-len='6'] {
+  font-size: min(40px, var(--room) / 6);
+}
+
+.guess.truth[data-len='7'] {
+  font-size: min(36px, var(--room) / 7);
+}
+
+/* 収録していない部活。打ってもらった文字をそのまま出すので、端末の書体にする。上下の余白で、ほかの名前と高さをそろえる */
+.guess.typed {
+  padding: 16px 0;
+  font-family: var(--ui);
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 40px;
+  max-width: var(--room);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.underline {
+  position: absolute;
+  bottom: 0;
+  left: -4px;
+  width: calc(100% + 8px);
+  height: 12px;
+  stroke-width: 2.5;
+}
+
+.guess .strike {
+  position: absolute;
+  top: 16px;
+  left: -8px;
+  width: calc(100% + 16px);
+  height: 40px;
+  stroke-width: 2.5;
+}
+
+/* 外れたら二重線で消す。線はそのまま、字だけをうすくする */
+.guess.struck .guess-text,
+.guess.struck .underline {
+  opacity: 0.5;
+}
+
+.guess.truth .underline,
+.guess.truth .strike {
+  display: none;
+}
+
+/* 外れた予想。小さく残して、二重線で消す */
+.wrong {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wrong li {
+  position: relative;
+  margin-bottom: 4px;
+  color: var(--red);
+  font-family: var(--hand);
+  font-size: 22px;
+  line-height: 28px;
+  opacity: 0.7;
+  transform-origin: left top;
+  -webkit-text-stroke: 0.4px var(--red);
+}
+
+.wrong svg {
+  position: absolute;
+  top: 4px;
+  left: -4px;
+  width: calc(100% + 8px);
+  height: 20px;
+  stroke-width: 2;
+}
+
+/* 判子。打ちおろす動きは app.js が付ける */
+.stamp {
+  position: absolute;
+  top: 20px;
+  right: -4px;
+  width: 92px;
+  height: 92px;
+  color: var(--red);
+  mix-blend-mode: multiply;
+  transform: rotate(var(--tilt, -9deg));
+}
+
+.stamp svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.stamp text {
+  fill: currentColor;
+  font-family: var(--print);
+  font-size: 33px;
+  font-weight: 600;
+}
+
+/* ---- 正解を教えてもらう ---- */
+
+.teach {
+  flex: none;
+  margin-top: 8px;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--rule-2);
+  border-radius: 8px;
+  background: var(--paper-up);
+  color: var(--ink);
+  font-family: var(--print);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 180ms var(--ease), transform 180ms var(--ease);
+}
+
+.chip:active {
+  background: var(--paper-down);
+  transform: scale(0.96);
+  transition-duration: 60ms;
+}
+
+@media (hover: hover) {
+  .chip:hover {
+    background: var(--paper-down);
+  }
+}
+
+.other {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.other input {
+  min-width: 0;
+  height: 48px;
+  padding: 0 12px;
+  border: 1px solid var(--rule-2);
+  border-radius: 8px;
+  background: var(--paper-up);
+  font-size: 16px; /* 16px 未満だと iOS が入力時に拡大する */
+}
+
+.other input::placeholder {
+  color: var(--ink-3);
+}
+
+.other .btn {
+  height: 48px;
+  font-size: 15px;
+}
+
+.teach .textlink {
+  margin-top: 8px;
+}
+
+/* ---- 結果 ---- */
+
+.report {
+  flex: none;
+  margin-top: 24px;
+}
+
+.clinch {
+  margin: 8px 0 0;
+  padding: 0;
+  border-top: 1px solid var(--rule);
+  list-style: none;
+}
+
+.clinch li {
+  display: grid;
+  grid-template-columns: 28px 1fr;
+  align-items: center;
+  min-height: 40px;
+  border-bottom: 1px solid var(--rule);
+  font-family: var(--print);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 24px;
+}
+
+.clinch svg {
+  width: 20px;
+  height: 20px;
+  stroke-width: 6;
+}
+
+.memo {
+  margin: 20px 0 0;
+  color: var(--red);
+  font-family: var(--hand);
+  font-size: 20px;
+  line-height: 28px;
+  transform: rotate(-1.5deg);
+  transform-origin: left center;
+  -webkit-text-stroke: 0.5px var(--red);
+}
+
+/* 共有ともう一度は、○ × があった場所 (画面の下) に置く */
+.finish {
+  flex: none;
+  padding-top: 24px;
+}
+
+.stats {
+  margin: 0 0 12px;
+  color: var(--ink-3);
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+/* ---- このゲームについて ---- */
+
+.about {
+  width: min(360px, calc(100vw - 48px));
+  padding: 24px;
+  border: 1px solid var(--rule-2);
+  border-radius: 12px;
+  background: var(--paper-up);
+  color: var(--ink);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.12);
+  transition: opacity 200ms var(--ease), transform 200ms var(--ease);
+}
+
+.about::backdrop {
+  background: rgb(35 32 27 / 0.4);
+  transition: opacity 200ms var(--ease);
+}
+
+@starting-style {
+  .about[open] {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+
+  .about[open]::backdrop {
+    opacity: 0;
+  }
+}
+
+.about-title {
+  margin: 0;
+  font-family: var(--print);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 28px;
+}
+
+.about .label {
+  margin-top: 16px;
+}
+
+/* 記録するものには ○、しないものには × を付ける */
+.about-items {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.about-items li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 24px;
+}
+
+.about-items svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  overflow: visible;
+  fill: none;
+  stroke: var(--ink-2);
+  stroke-width: 5;
+}
+
+.about-use {
+  margin: 4px 0 20px;
+  font-size: 14px;
+  line-height: 24px;
+}
+
+.about .btn {
+  width: 100%;
+  height: 48px;
+  font-size: 15px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 1ms !important;
+    transition-delay: 0s !important;
+  }
+}

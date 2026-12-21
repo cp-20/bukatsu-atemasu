@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>OGP 画像の型</title>
+<style>
+/* 共有したときに出る画像 (1200×630) の型。scripts/make-og.mjs が、部活ごとに撮る。
+   色と書体は public/style.css と同じ。フォントは切り出す前のものを使う。 */
+@font-face { font-family: 'Klee One'; src: url('/.cache/fonts/KleeOne-SemiBold.ttf'); font-weight: 600; }
+@font-face { font-family: 'Zen Kurenaido'; src: url('/.cache/fonts/ZenKurenaido-Regular.ttf'); font-weight: 400; }
+:root { --paper: #f3eee1; --ink: #23201b; --ink-2: #5a5246; --red: #c7281e; }
+* { box-sizing: border-box; }
+body { margin: 0; width: 1200px; height: 630px; overflow: hidden; background: var(--paper); color: var(--ink); font-family: 'Klee One', serif; font-weight: 600; }
+.card { position: relative; width: 1200px; height: 630px; padding: 52px 72px 56px; }
+.head { position: relative; padding-bottom: 20px; border-bottom: 5px solid var(--ink); font-size: 34px; line-height: 44px; letter-spacing: 0.04em; }
+.head::after { content: ''; position: absolute; right: 0; bottom: -13px; left: 0; border-bottom: 2px solid var(--ink); }
+.line { margin: 0; font-size: 46px; line-height: 64px; letter-spacing: 0.02em; }
+.say { margin-top: 40px; }
+.name { position: relative; display: inline-block; margin: 0 0 8px; color: var(--red); font-family: 'Zen Kurenaido', cursive; font-weight: 400; white-space: nowrap; -webkit-text-stroke: 3.5px var(--red); }
+/* --under は下線の位置。字が大きいほど字の下端が下がるので、字に重ならないように大きさごとに決める */
+.name[data-len='3'], .name[data-len='4'] { font-size: 188px; line-height: 208px; --under: -12px; }
+.name[data-len='5'] { font-size: 156px; line-height: 208px; --under: 4px; }
+.name[data-len='6'], .name[data-len='7'] { font-size: 112px; line-height: 208px; --under: 20px; -webkit-text-stroke-width: 2.5px; }
+.pen { overflow: visible; fill: none; stroke: var(--red); stroke-linecap: round; stroke-linejoin: round; }
+.underline { position: absolute; bottom: var(--under); left: -12px; width: calc(100% + 24px); height: 28px; stroke-width: 3.5; }
+.stamp { position: absolute; top: 204px; right: 52px; width: 268px; height: 268px; color: var(--red); mix-blend-mode: multiply; transform: rotate(-9deg); }
+.stamp text { fill: currentColor; font-family: 'Klee One', serif; font-size: 33px; font-weight: 600; }
+.foot { position: absolute; right: 72px; bottom: 44px; left: 72px; display: flex; align-items: center; gap: 12px; color: var(--ink-2); font-size: 32px; line-height: 44px; letter-spacing: 0.02em; }
+.foot svg { width: 36px; height: 36px; stroke-width: 6; }
+.title { margin: 60px 0 0; font-size: 136px; line-height: 164px; letter-spacing: 0.02em; }
+.title span { display: block; }
+.marks { position: absolute; top: 180px; right: 76px; display: grid; gap: 18px; }
+.marks svg { width: 108px; height: 108px; stroke-width: 4.6; }
+.lost { margin: 96px 0 0; font-size: 74px; line-height: 112px; letter-spacing: 0.02em; }
+.lost span { display: block; }
+/* 答えの並びを書きこむ画像の、印の型。濃さだけを取り出すので、黒い地に白で描く (src/card.js が赤に塗る) */
+.sprites { position: absolute; top: 0; left: 0; display: flex; width: 120px; height: 40px; background: #000; }
+.sprites svg { width: 40px; height: 40px; padding: 4px; stroke: #fff; stroke-width: 6; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="m-yes" viewBox="0 0 48 48"><path d="M23 41.5C13 41.8 6.2 33.5 6.6 23.6 7 13.5 14.5 6.4 24.6 6.6 34.6 6.8 41.8 14.4 41.4 24.4 41 34.2 33.2 41.6 23.6 41.2 21.5 41.1 19.8 40.6 18.4 39.9"/></symbol>
+    <symbol id="m-no" viewBox="0 0 48 48"><path d="M36.5 10.5C30 17 18 30 10.5 38.2M11 10C18 17.5 30.5 30.5 37.5 37.8"/></symbol>
+    <symbol id="m-unk" viewBox="0 0 48 48"><path d="M24.6 7.2C19 17.5 12.8 28.6 7.4 38.6 18.5 38.2 30 38.4 41.2 38.2 35.4 28 29.6 17.4 23.4 6.4"/></symbol>
+    <filter id="ink" x="-5%" y="-5%" width="110%" height="110%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.62" numOctaves="2" seed="11" result="n"/>
+      <feColorMatrix in="n" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  -7 0 0 0 5.1" result="m"/>
+      <feComposite in="SourceGraphic" in2="m" operator="in"/>
+    </filter>
+  </defs>
+</svg>
+
+<div class="sprites" id="sprites" hidden>
+  <svg class="pen" viewBox="0 0 48 48"><use href="#m-no"/></svg>
+  <svg class="pen" viewBox="0 0 48 48"><use href="#m-yes"/></svg>
+  <svg class="pen" viewBox="0 0 48 48"><use href="#m-unk"/></svg>
+</div>
+
+<div class="card" id="card">
+  <div class="head">中学の部活、当てます</div>
+
+  <div id="hit" hidden>
+    <div class="say">
+      <p class="line">あなたは中学のとき、</p>
+      <div class="name" id="name"><span id="name-text"></span><svg class="pen underline" viewBox="0 0 200 12" preserveAspectRatio="none"><path d="M3 7C40 3.5 90 9.5 140 6 162 4.5 182 6.5 197 5"/></svg></div>
+      <p class="line">でしたね</p>
+    </div>
+  </div>
+
+  <div id="miss" hidden>
+    <p class="lost"><span>この人の部活は、</span><span>当てられませんでした</span></p>
+  </div>
+
+  <div id="default" hidden>
+    <p class="title"><span>中学の部活、</span><span>当てます</span></p>
+    <div class="marks">
+      <svg class="pen" viewBox="0 0 48 48"><use href="#m-yes"/></svg>
+      <svg class="pen" viewBox="0 0 48 48"><use href="#m-no"/></svg>
+      <svg class="pen" viewBox="0 0 48 48"><use href="#m-unk"/></svg>
+    </div>
+  </div>
+
+  <div class="stamp" id="stamp" hidden>
+    <svg viewBox="0 0 100 100">
+      <g filter="url(#ink)">
+        <circle cx="50" cy="50" r="45" fill="none" stroke="currentColor" stroke-width="4"/>
+        <circle cx="50" cy="50" r="38.5" fill="none" stroke="currentColor" stroke-width="1.2"/>
+        <text id="stamp-a" x="50" y="46" text-anchor="middle"></text>
+        <text id="stamp-b" x="50" y="80" text-anchor="middle"></text>
+      </g>
+    </svg>
+  </div>
+
+  <div class="foot" id="foot">質問に<svg class="pen" viewBox="0 0 48 48"><use href="#m-yes"/></svg><svg class="pen" viewBox="0 0 48 48"><use href="#m-no"/></svg>で答えるだけで、中学のときの部活を言い当てます</div>
+</div>
+
+<script>
+  const q = new URLSearchParams(location.search);
+  const kind = q.get('kind') ?? 'default';
+  document.getElementById(kind).hidden = false;
+  if (kind === 'sprites') document.getElementById('card').hidden = true;
+  // band=0 は、答えの並びを書きこむ画像の上の部分。下の帯 (512px より下) を空けておく
+  if (q.get('band') === '0') document.getElementById('foot').hidden = true;
+  if (kind === 'hit') {
+    const name = q.get('name');
+    document.getElementById('name-text').textContent = name;
+    document.getElementById('name').dataset.len = String(name.length);
+  }
+  if (kind === 'hit' || kind === 'miss') {
+    const [a, b] = kind === 'hit' ? ['的', '中'] : ['不', '覚'];
+    document.getElementById('stamp-a').textContent = a;
+    document.getElementById('stamp-b').textContent = b;
+    document.getElementById('stamp').hidden = false;
+  }
+</script>
+</body>
+</html>
