@@ -66,6 +66,7 @@ export function mount(root, { pid, title, postId, sendLink, track }) {
   if (original) list.append(original);
 
   let items = [];
+  const rows = new WeakMap();
   let submitted = false;
   let offset = 0;
   let busy = false;
@@ -83,7 +84,7 @@ export function mount(root, { pid, title, postId, sendLink, track }) {
       if (err.message === 'missing') {
         const id = Number(button?.closest('article')?.dataset.id);
         items = items.filter((it) => it.id !== id);
-        list.replaceChildren(...items.map(entry));
+        updateRows();
       } else retry.hidden = !initial;
     } finally {
       if (button) button.disabled = false;
@@ -132,9 +133,29 @@ export function mount(root, { pid, title, postId, sendLink, track }) {
     return row;
   }
 
+  // 続きを開くたびに、既読の投稿の本文やボタンまで組み直さない。
+  // API から新しい内容が届いた投稿だけ別のオブジェクトになる。
+  function updateRows() {
+    let next = list.firstChild;
+    for (const post of items) {
+      let row = rows.get(post);
+      if (!row) {
+        row = entry(post);
+        rows.set(post, row);
+      }
+      if (row === next) next = next.nextSibling;
+      else list.insertBefore(row, next);
+    }
+    while (next) {
+      const stale = next;
+      next = next.nextSibling;
+      stale.remove();
+    }
+  }
+
   function render() {
     items.sort((a, b) => b.likes - a.likes || b.id - a.id);
-    list.replaceChildren(...items.map(entry));
+    updateRows();
     form.hidden = single || submitted;
     write.hidden = form.hidden || !items.length;
   }
