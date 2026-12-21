@@ -82,7 +82,7 @@ const el = {
 
 let learned = null;
 let refreshAt = 0;
-let model = buildModel(data);
+let model;
 let game = null;
 let playId = '';
 let busy = false;
@@ -252,6 +252,8 @@ async function startGame() {
   loadLearned();
   // 結果のひとことにだけ必要な文字は、質問に答えている間に読む。
   if (!game) document.fonts.load('20px "Zen Kurenaido"', '。').catch(() => {});
+  // 集計が先に届いた場合は、その表だけで始める。届いていなくても通信を待たない。
+  model ??= buildModel(data);
   game = new Game(model, rng, game?.answers.map((a) => a.q));
   playId = newId();
   await sink(el.cover.hidden ? el.exam : el.cover);

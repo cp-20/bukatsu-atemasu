@@ -92,10 +92,11 @@ export function buildModel({ CLUBS: base, QUESTIONS }, learned = null) {
   });
 
   const answerRate = new Float64Array(Q);
-  const p = new Float64Array(Q * C); // 「はい」の割合 (実測を混ぜたもの)
+  // 約8割を占める2%のセルは先に埋める。学習済みのセルと新しい部活は下で上書きする。
+  const p = new Float64Array(Q * C).fill(common);
   const differences = []; // 質問ごとに [部の番号, ○の割合の差, 答えのエントロピーの差] を並べる
-  const lyes = new Float64Array(Q * C);
-  const lno = new Float64Array(Q * C);
+  const lyes = new Float64Array(Q * C).fill(Math.log(common));
+  const lno = new Float64Array(Q * C).fill(Math.log(1 - common));
   QUESTIONS.forEach((q, qi) => {
     const offset = qi * C;
     const diff = [];
@@ -106,6 +107,7 @@ export function buildModel({ CLUBS: base, QUESTIONS }, learned = null) {
     let mean;
     for (let c = 0; c < C; c++) {
       const cell = cells?.[CLUBS[c].id];
+      if (!cell && c < base.length && q.p[c] === 0.02) continue;
       const y = count(cell?.[0]);
       const n = count(cell?.[1]);
       // 先に初期の部活を計算しておき、新しい部活には似た部活の学習後の平均を1件分だけ借りる。
@@ -122,11 +124,18 @@ export function buildModel({ CLUBS: base, QUESTIONS }, learned = null) {
       lno[offset + c] = Math.log(1 - e);
       if (e !== common) diff.push(c, e - common, entropy(e) - commonEntropy);
     }
-    differences.push(Float64Array.from(diff));
+    differences.push(diff);
   });
 
+  const groups = new Map();
+  for (const [i, { x }] of QUESTIONS.entries()) {
+    if (!x) continue;
+    if (!groups.has(x)) groups.set(x, []);
+    groups.get(x).push(i);
+  }
+  const siblings = QUESTIONS.map(({ x }) => groups.get(x));
   const logPrior = prior.map(Math.log);
-  return { clubs: CLUBS, questions: QUESTIONS, C, Q, prior, logPrior, p, lyes, lno, differences, answerRate, mistakes, implied };
+  return { clubs: CLUBS, questions: QUESTIONS, C, Q, prior, logPrior, p, lyes, lno, differences, answerRate, mistakes, implied, siblings };
 }
 
 /** answers: [{ q: 質問の番号, a: YES | NO | UNK }]。excluded: 外れと分かった部活の番号。 */
@@ -181,22 +190,20 @@ function comparison(model, post) {
 }
 
 /** 質問ごとの期待情報利得を求める。出題時は、今は聞かない話題の計算を省く。 */
-function choices(model, post, answers, opening = false, skipTopic = null) {
-  const { Q, differences, questions, answerRate } = model;
+function eachChoice(model, post, answers, opening, skipTopic, visit) {
+  const { Q, differences, questions, answerRate, siblings } = model;
   const weights = comparison(model, post);
-  const asked = new Set();
-  const usedGroups = new Set();
+  const skip = new Uint8Array(Q);
   for (const { q, a } of answers) {
-    asked.add(q);
+    skip[q] = 1;
     if (a === UNK) continue;
-    if (questions[q].x) usedGroups.add(questions[q].x);
-    for (const skip of model.implied[a].get(q) ?? []) asked.add(skip);
+    if (siblings[q]) for (const other of siblings[q]) skip[other] = 1;
+    const implied = model.implied[a].get(q);
+    if (implied) for (const other of implied) skip[other] = 1;
   }
-  const out = [];
   for (let qi = 0; qi < Q; qi++) {
     const question = questions[qi];
-    if (asked.has(qi) || (question.x && usedGroups.has(question.x))) continue;
-    if ((opening && question.direct) || question.topic === skipTopic) continue;
+    if (skip[qi] || (opening && question.direct) || question.topic === skipTopic) continue;
     // 相互情報量は、部活と答えを入れ替えて計算しても同じ。
     // H(答え) - H(答え | 部活) なら、部活ごとの対数を毎回計算せずに済む。
     // weights の合計は1なので、共通分は一度だけでよい。学習で変わった値も差分に含む。
@@ -204,24 +211,27 @@ function choices(model, post, answers, opening = false, skipTopic = null) {
     let conditional = commonEntropy;
     const diff = differences[qi];
     for (let i = 0; i < diff.length; i += 3) {
-      const weight = weights[diff[i]];
+      const weight = weights[diff[i] | 0]; // 3つ組の先頭だけは配列の添字
       py += weight * diff[i + 1];
       conditional += weight * diff[i + 2];
     }
     // △のときは候補を絞れないので、○か×をもらえる割合を掛ける。
     const gain = Math.max(0, entropy(py) - conditional) * answerRate[qi];
-    out.push({ q: qi, gain, score: gain * question.w, py });
+    visit(qi, gain, py);
   }
-  return out;
 }
 
 /** 出題前の素点。テストや集計で、話題による調整とは別に比較できる。 */
 export function rankQuestions(model, post, answers) {
-  return choices(model, post, answers).sort((a, b) => b.score - a.score);
+  const out = [];
+  eachChoice(model, post, answers, false, null, (q, gain, py) => {
+    out.push({ q, gain, score: gain * model.questions[q].w, py });
+  });
+  return out.sort((a, b) => b.score - a.score);
 }
 
 /** まず思い出を聞き、見当がついたら「はい」になりそうなことを確かめる。 */
-function pickQuestion(model, post, answers, rng, recent, sharp = false) {
+function pickQuestion({ model, answers, rng, recent }, post, scores, sharp = false) {
   const opening = answers.length < 3;
   const last = answers.at(-1);
   const prev = answers.at(-2);
@@ -229,43 +239,47 @@ function pickQuestion(model, post, answers, rng, recent, sharp = false) {
   let no = 0;
   for (let i = answers.length - 1; i >= 0 && answers[i].a === NO; i--) no++;
   const change = no >= 2 || (prev && model.questions[prev.q].topic === topic);
-  const pool = choices(model, post, answers, opening, change ? topic : null);
   const lead = argmax(post);
   const minGain = answers.length < LIMITS.minQ ? 0 : LIMITS.minGain;
-  let best = null;
-  for (const item of pool) {
-    const { q, gain } = item;
-    if (gain < minGain) continue;
+  let best = -1, bestScore = -1, bestGain = 0;
+  // 1問ごとに全候補のオブジェクトを作らず、この回の得点だけを残す。
+  if (!sharp) scores.fill(-1);
+  eachChoice(model, post, answers, opening, change ? topic : null, (q, gain, py) => {
+    if (gain < minGain) return;
+    let score = gain;
     // 最後の確かめと追試は、残る候補の区別を優先する。
-    if (sharp) {
-      item.score = gain;
-    } else {
-      if (topic && model.questions[q].topic === topic) item.score *= last.a === YES ? 1.2 : 0.85;
+    if (!sharp) {
+      score *= model.questions[q].w;
+      if (topic && model.questions[q].topic === topic) score *= last.a === YES ? 1.2 : 0.85;
       // 見当がついたらその部らしいことを聞く。×が3つ続いたら一度その見立てを離れ、
       // 残る候補の多くに共通する経験を探す。×が続くほど「はい」になりやすさを重く見る。
-      if (!opening && post[lead] >= LIMITS.focusAt && no < 3) item.score *= 1.3 + model.p[q * model.C + lead];
-      else if (no >= 2) item.score *= (0.15 + item.py) ** Math.min(no + 1, 4);
+      if (!opening && post[lead] >= LIMITS.focusAt && no < 3) score *= 1.3 + model.p[q * model.C + lead];
+      else if (no >= 2) score *= (0.15 + py) ** Math.min(no + 1, 4);
       // 「もう一度」の出だしは変える。後半はその部の決め手をもう一度聞けるようにする。
-      if (recent.has(q)) item.score *= opening ? 0.35 : 0.8;
+      if (recent.has(q)) score *= opening ? 0.35 : 0.8;
+      scores[q] = score;
     }
-    if (!best || item.score > best.score) best = item;
-  }
-  if (!best) return { q: -1, gain: 0 };
-  if (sharp) return best;
+    if (score > bestScore) {
+      best = q;
+      bestScore = score;
+      bestGain = gain;
+    }
+  });
+  if (best < 0 || sharp) return { q: best, gain: bestGain };
 
   // 序盤は広く選び、見当がつくにつれて有力な質問に絞る。
-  const cutoff = best.score * (opening ? 0.6 : post[lead] < LIMITS.focusAt ? 0.88 : 0.92);
+  const cutoff = bestScore * (opening ? 0.6 : post[lead] < LIMITS.focusAt ? 0.88 : 0.92);
   let total = 0;
-  for (const item of pool) {
-    if (item.score >= cutoff && item.gain >= minGain) total += item.score ** 3;
+  for (let q = 0; q < scores.length; q++) {
+    if (scores[q] >= cutoff) total += scores[q] ** 3;
   }
   let t = rng() * total;
-  for (const item of pool) {
-    if (item.score < cutoff || item.gain < minGain) continue;
-    t -= item.score ** 3;
-    if (t <= 0) return item;
+  for (let q = 0; q < scores.length; q++) {
+    if (scores[q] < cutoff) continue;
+    t -= scores[q] ** 3;
+    if (t <= 0) return { q };
   }
-  return best;
+  return { q: best };
 }
 
 const logit = (v) => {
@@ -320,6 +334,8 @@ export function surprises(model, answers, club, k = 2, under = 0.25) {
  * state: 'ask' (question を出している) → 'guess' (guess を告げている) → 'done' (当たり) / 'giveup' (2回外れ)
  */
 export class Game {
+  #scores;
+
   constructor(model, rng = Math.random, recent = []) {
     this.model = model;
     this.rng = rng;
@@ -329,7 +345,8 @@ export class Game {
     this.phase = 1; // 2 は追試
     this.phaseStart = 0; // この段階の最初の回答の位置 (これより前には戻れない)
     this.state = 'ask';
-    this.question = pickQuestion(model, this.post(), this.answers, rng, this.recent).q;
+    this.#scores = new Float64Array(model.Q);
+    this.question = pickQuestion(this, this.post(), this.#scores).q;
     this.guess = -1;
   }
 
@@ -391,12 +408,12 @@ export class Game {
     if (this.phase === 1) {
       if (n < LIMITS.maxQ && !(n >= LIMITS.minQ && top >= LIMITS.sure)) {
         const likely = top >= LIMITS.stopAt;
-        const pick = pickQuestion(this.model, post, this.answers, this.rng, this.recent, likely);
+        const pick = pickQuestion(this, post, this.#scores, likely);
         // ほぼ決まっていても、少ない部活と区別できる質問が残っていれば、それを聞いてから判定する
         if (n < LIMITS.minQ || !likely || pick.gain >= LIMITS.decisive) next = pick.q;
       }
     } else if (top < LIMITS.retryAt && n - this.phaseStart < LIMITS.extraQ) {
-      next = pickQuestion(this.model, post, this.answers, this.rng, this.recent, true).q;
+      next = pickQuestion(this, post, this.#scores, true).q;
     }
     if (next < 0) {
       this.state = 'guess';

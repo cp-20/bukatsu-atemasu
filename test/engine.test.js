@@ -14,6 +14,38 @@ test('事前確率と事後確率は合計1になる', () => {
   close(post.reduce((a, b) => a + b, 0), 1);
 });
 
+test('既定値をまとめて計算しても全ての部と質問で割合と対数が同じになる', () => {
+  const cells = { window: { takkyu: [12, 7], yakyu: [0, 0] }, outdoor: { pc: [15, 2] } };
+  for (const sample of [null, { cells }]) {
+    // 記録のない組に明示的な0票を渡すと、既定値を含めて全セルを個別に計算できる。
+    const full = Object.fromEntries(data.QUESTIONS.map(({ id }) => [id, Object.fromEntries(
+      data.CLUBS.map((club) => [club.id, sample?.cells[id]?.[club.id] ?? [0, 0]]),
+    )]));
+    const expected = buildModel(data, { cells: full });
+    const actual = buildModel(data, sample);
+    for (const key of ['p', 'lyes', 'lno', 'differences']) assert.deepEqual(actual[key], expected[key], key);
+  }
+});
+
+test('同じモデルを使う複数のゲームと順位の取得で、出題候補が混ざらない', () => {
+  const game = (seed) => new Game(model, mulberry32(seed), [0, 1, 2]);
+  const order = (g, distract = () => {}) => {
+    while (g.state === 'ask') {
+      distract();
+      g.answer(g.number % 4 === 0 ? UNK : g.number % 2);
+    }
+    return [g.answers, g.guess];
+  };
+  const before = rankQuestions(model, posterior(model, []), []);
+  const expected = order(game(7));
+  const other = game(4);
+  assert.deepEqual(order(game(7), () => {
+    if (other.state === 'ask') other.answer(NO);
+    rankQuestions(model, other.post(), other.answers);
+  }), expected);
+  assert.deepEqual(rankQuestions(model, posterior(model, []), []), before);
+});
+
 test('類似部活がないとき、未回答の珍しい経験を一律50%と予想しない', () => {
   const learned = { additions: [{ id: 'u1', name: 'コーフボール部', near: [] }], clubs: { u1: [3, 0] }, cells: {} };
   const next = buildModel(data, learned);
