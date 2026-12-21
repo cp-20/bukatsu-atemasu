@@ -1535,6 +1535,10 @@ e2e('あるあるが多くても上位の投稿からすぐ書き足せて、続
   }
   const { page, close } = await open();
   t.after(close);
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'share', { value: undefined });
+    Object.defineProperty(navigator, 'clipboard', { value: undefined });
+  });
   await page.locator('#start').click();
   await answerAs(page, 'takkyu');
   await page.locator('.ans[data-a="1"]').click();
@@ -1546,10 +1550,13 @@ e2e('あるあるが多くても上位の投稿からすぐ書き足せて、続
   const initial = await shareY();
   assert.ok(initial < (await thread.boundingBox()).y);
   const first = await posts.first().elementHandle();
+  await thread.locator('article').nth(1).locator('.send').click();
+  await thread.locator('.manual-copy').waitFor();
   const text = '台を片付けた瞬間にもう一試合したくなる';
   await thread.locator('textarea').fill(text);
   await thread.locator('button[type="submit"]').click();
   await thread.locator('.remove').waitFor();
+  assert.equal(await thread.locator('.manual-copy').count(), 0, '一覧の更新で共有の一時表示を閉じる');
   assert.ok((await posts.allTextContents()).includes(text));
   for (let i = 0; i < 2 && await thread.locator('.more').isVisible(); i++) {
     await thread.locator('.more').click();

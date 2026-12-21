@@ -66,7 +66,7 @@ export function mount(root, { pid, title, postId, sendLink, track }) {
   if (original) list.append(original);
 
   let items = [];
-  const rows = new WeakMap();
+  const rowByPost = new WeakMap();
   let submitted = false;
   let offset = 0;
   let busy = false;
@@ -110,6 +110,7 @@ export function mount(root, { pid, title, postId, sendLink, track }) {
     showLikes();
     like.onclick = () => run(async () => {
       const { item } = await api('like', { postId: post.id, liked: !post.liked });
+      if (post.mine !== item.mine || post.text !== item.text) rowByPost.delete(post);
       Object.assign(post, item);
       // 押した瞬間に投稿を画面外へ動かさない。次に一覧を読むときに順位を更新する。
       showLikes();
@@ -117,9 +118,13 @@ export function mount(root, { pid, title, postId, sendLink, track }) {
     }, like);
     const native = typeof navigator.share === 'function';
     share.querySelector('span').textContent = native ? 'この投稿を送る' : '投稿リンクをコピー';
-    share.onclick = () => sendLink(share, {
-      path: '/aruaru/' + post.id, title, text: title + '\n' + post.text, content: 'aruaru',
-    }, native);
+    share.onclick = () => {
+      // 次の一覧更新では、この行だけ作り直してコピーの一時表示を閉じる。
+      rowByPost.delete(post);
+      return sendLink(share, {
+        path: '/aruaru/' + post.id, title, text: title + '\n' + post.text, content: 'aruaru',
+      }, native);
+    };
     if (remove) remove.onclick = () => {
       if (!confirm('この投稿を削除しますか？')) return;
       run(async () => {
@@ -134,14 +139,14 @@ export function mount(root, { pid, title, postId, sendLink, track }) {
   }
 
   // 続きを開くたびに、既読の投稿の本文やボタンまで組み直さない。
-  // API から新しい内容が届いた投稿だけ別のオブジェクトになる。
+  // API から新しい内容が届いた行と、共有で表示が変わった行だけを作り直す。
   function updateRows() {
     let next = list.firstChild;
     for (const post of items) {
-      let row = rows.get(post);
+      let row = rowByPost.get(post);
       if (!row) {
         row = entry(post);
-        rows.set(post, row);
+        rowByPost.set(post, row);
       }
       if (row === next) next = next.nextSibling;
       else list.insertBefore(row, next);
