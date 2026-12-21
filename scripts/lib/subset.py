@@ -8,24 +8,59 @@ from pathlib import Path
 from fontTools import subset
 from fontTools.ttLib import TTFont
 from fontTools.ttLib.scaleUpem import scale_upem
+from fontTools.ttLib.tables._g_l_y_f import flagOnCurve
 
 
-def cut(src, text, cover=False):
+def compact_curves(font, tolerance):
+    # TrueType は連続した制御点の中点を補う。そこから各軸で許容差以内の点を省く。
+    for name in font.getGlyphOrder():
+        glyph = font['glyf'][name]
+        if glyph.numberOfContours < 1:
+            continue
+        xy, flags = glyph.coordinates, glyph.flags
+        xy.toInt()
+        keep = []
+        start = 0
+        for j, end in enumerate(glyph.endPtsOfContours):
+            first = len(keep)
+            for i in range(start, end + 1):
+                a = i - 1 if i > start else end
+                b = i + 1 if i < end else start
+                if flags[i] & flagOnCurve:
+                    if flags[a] & flagOnCurve and xy[i] == xy[a]:
+                        continue
+                    if not (flags[a] | flags[b]) & flagOnCurve:
+                        x, y = xy[i]
+                        u, v = xy[a]
+                        w, z = xy[b]
+                        if max(abs(2 * x - u - w), abs(2 * y - v - z)) <= 2 * tolerance:
+                            continue
+                keep.append(i)
+            if len(keep) - first < 3:
+                keep[first:] = range(start, end + 1)
+            glyph.endPtsOfContours[j] = len(keep) - 1
+            start = end + 1
+        glyph.coordinates = type(xy)(xy[i] for i in keep)
+        glyph.flags = bytearray(flags[i] for i in keep)
+
+
+def cut(src, text, shared=False, body=False):
     font = TTFont(src, recalcTimestamp=False)
     options = subset.Options()
     # OFL の著作権表示、ライセンスとその URL を小さいファイルにも残す。
     options.name_IDs = [0, 1, 2, 3, 4, 5, 6, 13, 14]
     options.hinting = False
-    if not cover:
+    if not shared:
         # 横書きの字間調整だけを使う。縦書き・分数用の別字形は配らない。
         options.layout_features = ['kern']
         options.drop_tables += ['vhea', 'vmtx']
     sub = subset.Subsetter(options=options)
     sub.populate(text=text)
     sub.subset(font)
-    if not cover:
-        # 本文は1emを160分割する。24pxの質問で座標の丸め幅は片側最大0.075px。
-        scale_upem(font, 160)
+    if not shared:
+        scale_upem(font, 128 if body else 160)
+        if body:
+            compact_curves(font, 1)
     font.flavor = 'woff2'
     out = io.BytesIO()
     font.save(out)
@@ -38,7 +73,7 @@ def cut(src, text, cover=False):
 
 
 src, dest, text = sys.argv[1:]
-body = cut(src, text, dest.endswith('-cover.woff2'))
+body = cut(src, text, shared=dest.endswith('kurenaido-cover.woff2'), body=Path(dest).name == 'klee.woff2')
 Path(dest).write_bytes(body)
 names = json.load(sys.stdin)
 if names:

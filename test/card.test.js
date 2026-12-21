@@ -1,9 +1,9 @@
 // 共有画像に、その人の ○ × △ の並びを書きこむ (src/card.js と Worker の /card/<符号>.png)。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import worker, { ogTags } from '../src/worker.js';
-import { CARD, adler32, crc32 } from '../src/card.js';
+import worker from '../src/worker.js';
+import { CARD } from '../src/metadata.js';
+import { composePostCard, layoutPost } from '../src/card.js';
 import { packShare } from '../public/share.js';
 import { decode } from '../scripts/lib/png.mjs';
 import * as data from '../public/data.js';
@@ -13,34 +13,69 @@ const ctx = { waitUntil() {} };
 const call = (env, path, init) => worker.fetch(new Request(`https://bukatsu.example${path}`, init), env, ctx);
 const cardPath = (slug, marks) => `/card/${packShare(slug, marks)}.png`;
 const image = async (env, path) => new Uint8Array(await (await call(env, path)).arrayBuffer());
-const { width, bandY, x, y, cell, line, paper, rule, red } = CARD;
+const { width } = CARD;
+const bandY = 512, x = 72, y = 530, cell = 56, line = 2;
+const paper = [243, 238, 225], rule = [172, 168, 158], red = [199, 40, 30];
 const pixel = (png, px, py) => [...png.pixels.subarray((py * png.width + px) * 3, (py * png.width + px) * 3 + 3)];
 
-test('検査値の計算が、決まった値と合う', () => {
-  const text = new TextEncoder().encode('123456789');
-  assert.equal(crc32(text), 0xcbf43926);
-  assert.equal(adler32(text), 0x091e01de);
-  // 途中までの値を渡して続きから計算しても、同じになる
-  assert.equal(adler32(text.subarray(4), adler32(text.subarray(0, 4))), 0x091e01de);
-  const long = new Uint8Array(70000).fill(255);
-  assert.equal(adler32(long.subarray(30000), adler32(long.subarray(0, 30000))), adler32(long));
+test('あるあるの本文は言葉や句読点の区切りを優先し、全文を5行以内で読める', () => {
+  const simple = '実験の準備で放課後が終わる。';
+  assert.deepEqual(layoutPost(simple).lines, ['実験の準備で', '放課後が終わる。']);
+  const short = 'ラバーを貼り替えた日は、まず友達に触らせたくなる。';
+  assert.deepEqual(layoutPost(short).lines, ['ラバーを貼り替えた日は、', 'まず友達に触らせたくなる。']);
+  for (const text of ['足がしびれる', '「あと1本だけ」と言われてからが、なぜか一番長い。', '先輩の「ラスト」の意味を知った。'.repeat(5),
+    'サーブ練習がいつの間にか魔球の開発になってる🏓😂', 'バスケ部の練習が終わった後は、'.repeat(7).slice(0, 100)]) {
+    const { size, lines } = layoutPost(text);
+    assert.equal(lines.join(''), text);
+    assert.ok(lines.length <= 5 && size >= 40, text);
+    for (const line of lines) assert.doesNotMatch(line, /^[、。）」ーょっ]|[「（]$/);
+  }
 });
 
-test('答えの並びを書きこんだ画像は、正しい PNG で、上の部分は作りおきの画像と同じになる', async () => {
+test('投稿の絵文字を画像から落とさず、文字の種類も描き分ける', async () => {
+  const env = makeEnv();
+  const card = (suffix) => composePostCard(env, 'https://bukatsu.example/', '卓球部あるある', '球拾いが一番速い' + suffix);
+  assert.notDeepEqual(await card('🏓'), await card('😂'));
+});
+
+test('過去の画像キャッシュに残った文言とヘッダーを配らず、共有経路が違っても同じ画像を使う', async (t) => {
+  const env = makeEnv();
+  const path = cardPath('miss', '10210011');
+  const cache = new Map([['https://bukatsu.example' + path, new Response('古い画像')]]);
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'caches');
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'caches', original);
+    else delete globalThis.caches;
+  });
+  Object.defineProperty(globalThis, 'caches', { configurable: true, value: { default: {
+    match: async (req) => cache.get(req.url)?.clone(),
+    put: async (req, res) => cache.set(req.url, res),
+  } } });
+  const current = await call(env, path);
+  assert.equal(current.headers.get('x-robots-tag'), 'noindex');
+  assert.equal(current.headers.get('content-type'), 'image/png');
+  const next = await call(env, path + '?via=line');
+  assert.deepEqual(await next.bytes(), await current.bytes());
+  assert.equal(cache.size, 2);
+  const shared = await (await call(env, '/r/' + packShare('miss', '10210011'))).text();
+  const url = shared.match(/<meta property="og:image" content="([^"]+)">/)[1];
+  assert.ok(url.includes('?v=') && cache.has(url));
+
+  env.DB.raw.exec("INSERT INTO community_clubs(name) VALUES ('コーフボール部')");
+  const community = cardPath('u1', '10210011');
+  assert.equal((await call(env, community)).status, 200);
+  env.DB.raw.exec('UPDATE community_clubs SET enabled=0');
+  assert.equal((await call(env, community)).status, 404, '非公開になった画像をキャッシュからも返さない');
+});
+
+test('答えの並びごとに正しいPNGができ、実際の回答だけを解答欄に描く', async () => {
   const env = makeEnv();
   const res = await call(env, cardPath('takkyu', '10210011'));
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('content-type'), 'image/png');
   assert.match(res.headers.get('cache-control'), /immutable/);
-  // decode は、チャンクごとの検査値と、画素全体の検査値 (上の部分と帯をつないだ値) を確かめる
   const png = decode(new Uint8Array(await res.arrayBuffer()));
   assert.deepEqual([png.width, png.height], [CARD.width, CARD.height]);
-  assert.deepEqual(png.chunks, ['IHDR', 'IDAT', 'IDAT', 'IEND']);
-
-  const still = decode(readFileSync('public/og/takkyu.png'));
-  const top = bandY * width * 3;
-  assert.ok(Buffer.from(png.pixels.subarray(0, top)).equals(Buffer.from(still.pixels.subarray(0, top))), '上の部分が、答えの並びなしの画像とちがう');
-
   // 帯: 答えの数だけますがあり、印は赤、ますの外は紙の色のまま
   const marks = '10210011';
   assert.deepEqual(pixel(png, x, y), rule, '解答欄の左上の角');
@@ -63,7 +98,28 @@ test('答えの並びを書きこんだ画像は、正しい PNG で、上の部
   assert.notDeepEqual(await image(env, cardPath('takkyu', marks)), await image(env, cardPath('takkyu', '10210010')));
 });
 
-test('どの部活でも、いちばん長い並びまで書きこめる', async () => {
+test('辞書と投稿から覚えた部活を、同じ判子と解答欄の間に実際の名前で描く', async () => {
+  const env = makeEnv();
+  env.DB.raw.exec("INSERT INTO community_clubs(name) VALUES ('コーフボール部'), ('コンピューターゲーム部')");
+  const names = new Set();
+  let example;
+  for (const id of ['club:物理部', 'club:馬術部', 'u1', 'u2']) {
+    const png = decode(await image(env, cardPath(id, '10210011')));
+    const crop = (x, y, w, h) => Buffer.concat(Array.from({ length: h }, (_, i) => {
+      const start = ((y + i) * width + x) * 3;
+      return png.pixels.subarray(start, start + w * 3);
+    }));
+    const name = crop(48, 221, 812, 222);
+    assert.ok(name.some((value) => value === red[0]), id);
+    names.add(name.toString('base64'));
+    const fixed = [crop(870, 180, 330, 322), crop(0, bandY, width, CARD.height - bandY)];
+    if (!example) example = fixed;
+    for (const [i, part] of fixed.entries()) assert.ok(part.equals(example[i]), id + 'の判子や解答欄が変わった');
+  }
+  assert.equal(names.size, 4, '部活名ごとに別の絵になる');
+});
+
+test('どの部活でも、従来の18問の並びを同じ位置に書きこめる', async () => {
   const env = makeEnv();
   for (const slug of [...data.CLUBS.map((c) => c.id), 'miss']) {
     const png = decode(await image(env, cardPath(slug, '012'.repeat(6))));
@@ -71,6 +127,17 @@ test('どの部活でも、いちばん長い並びまで書きこめる', async
     // 18ます並べても、右の余白に収まる
     assert.deepEqual(pixel(png, x + 18 * cell, y + cell), rule, slug);
     assert.ok(x + 18 * cell + line <= width - x);
+  }
+});
+
+test('19〜23問の答案は、最後のますも印も左右の余白に収まる', async () => {
+  const env = makeEnv();
+  for (let n = 19; n <= 23; n++) {
+    const png = decode(await image(env, cardPath('earth', '1'.repeat(n))));
+    const end = x + n * 44;
+    assert.deepEqual(pixel(png, end, y + cell / 2), rule);
+    assert.ok(end + line <= width - x);
+    assert.ok(Array.from({ length: 40 }, (_, dx) => pixel(png, end - 42 + dx, y + cell / 2)).some((rgb) => rgb[0] === red[0]));
   }
 });
 
@@ -88,7 +155,8 @@ test('答えの並びが付いたリンクは、その並びの画像を指す',
   const env = makeEnv();
   const token = packShare('takkyu', '10210011');
   const shared = await (await call(env, `/r/${token}`)).text();
-  assert.ok(shared.includes(`<meta property="og:image" content="https://bukatsu.example/card/${token}.png">`));
+  const photo = new URL(shared.match(/<meta property="og:image" content="([^"]+)">/)[1]);
+  assert.equal(photo.origin + photo.pathname, `https://bukatsu.example/card/${token}.png`);
   assert.ok(shared.includes(`<meta property="og:url" content="https://bukatsu.example/r/${token}">`));
   assert.match(shared, /卓球部と当てられました/);
   // リンクにも見出しのタグにも、部活の id と答えの並びをそのまま書かない
@@ -97,9 +165,7 @@ test('答えの並びが付いたリンクは、その並びの画像を指す',
   const lostPage = await (await call(env, `/r/${lost}`)).text();
   assert.ok(lostPage.includes(`/card/${lost}.png`));
   assert.match(lostPage, /当てられませんでした/);
-  // 並びが無ければ、これまでどおり部活ごとの画像
-  assert.ok(ogTags('https://x.example', 'takkyu').includes('/og/takkyu.png'));
-  assert.match(await (await call(env, '/r/takkyu')).text(), /og\/takkyu\.png/);
+  assert.equal((await call(env, '/r/takkyu')).status, 404);
   // 書きかえた符号は、ふつうの見出しで返す (だれの結果でもない)
   const edited = token.slice(0, 9) + (token[9] === 'A' ? 'B' : 'A');
   const plain = await (await call(env, `/r/${edited}`)).text();

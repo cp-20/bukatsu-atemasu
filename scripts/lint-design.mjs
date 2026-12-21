@@ -132,7 +132,7 @@ const html = strip(readFileSync('public/index.html', 'utf8'));
 
 // ---- 説明を書かない ----
 
-// 指示や案内の言い回し。画面に出る文 (app.js の文字列と、「このゲームについて」を除く index.html) で使わない
+// 指示や案内の言い回し。画面に出る文 (app.js の文字列と、「遊び方」を除く index.html) で使わない
 const INSTRUCTION = /ください|できます|しましょう|タップ|クリック|押して|選んで|入力して/;
 const visible = (fragment) => fragment.replace(/<(svg|noscript)[\s\S]*?<\/\1>/g, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 const page = html.replace(/<dialog[\s\S]*?<\/dialog>/g, '');
@@ -143,23 +143,38 @@ for (const m of strip(readFileSync('public/app.js', 'utf8')).matchAll(/'((?:[^'\
 }
 if (EXPLAINERS.test(html.replace(/class="([^"]*)"/g, (_, names) => names.split(/\s+/).map((n) => `.${n}`).join(' ')))) fail('index.html', '説明を書くための部品を作らない');
 // 画面ごとの、はじめから置いてある文字数の上限。足すなら、何かを削る
-const BUDGET = { cover: 24, exam: 36 };
-/** .screen.name の開始から、対になる終了タグまで。中に section が入れ子になっていても、画面の終わりまでを返す。 */
-function screenOf(name) {
-  const start = html.indexOf(`<section class="screen ${name}"`);
-  if (start < 0) return null;
+// 回答ボタン、正解の入力欄、結果の共有欄は同時には出ない。結果には端末共有とLINEの片方だけを表示する。
+const BUDGET = { cover: 18, exam: 28 };
+const countText = (fragment) => visible(fragment).replace(/\s/g, '').length;
+/** 同じタグが入れ子になっていても、対になる終了タグまでを返す。 */
+function block(tag, name) {
+  const start = html.indexOf(`<${tag} class="${name}"`);
+  if (start < 0) return '';
   let depth = 0;
-  for (const tag of html.slice(start).matchAll(/<section\b|<\/section>/g)) {
-    depth += tag[0] === '</section>' ? -1 : 1;
-    if (depth === 0) return html.slice(start, start + tag.index + tag[0].length);
+  for (const match of html.slice(start).matchAll(new RegExp(`<(/?)${tag}\\b[^>]*>`, 'g'))) {
+    depth += match[1] ? -1 : 1;
+    if (depth === 0) return html.slice(start, start + match.index + match[0].length);
   }
-  return null;
+  return '';
 }
 for (const [name, max] of Object.entries(BUDGET)) {
-  const section = screenOf(name);
+  const section = block('section', 'screen ' + name);
   if (!section) fail('index.html', `.screen.${name} が無い`);
   else {
-    const count = visible(section).replace(/\s/g, '').length;
+    const count = Math.max(...['play', 'teach', 'native', 'line'].map((state) => {
+      let variant = section;
+      if (state !== 'teach') variant = variant.replace(block('div', 'teach'), '');
+      if (state !== 'play') variant = variant.replace(block('div', 'controls'), '');
+      if (state === 'play' || state === 'teach') {
+        return countText(variant.replace(block('div', 'report'), '').replace(block('div', 'finish'), ''));
+      }
+      variant = variant.replace(new RegExp(`<(button|a) [^>]*id="${state}"[^>]*>.*?</\\1>`), '');
+      // 「読み違い」は外れたとき、「結果を共有」の見出しは的中してあるあるが出たときだけ。
+      return Math.max(
+        countText(variant.replace(block('div', 'report'), '')),
+        countText(variant.replace(block('h2', 'share-title'), '')),
+      );
+    }));
     if (count > max) fail('index.html', `.screen.${name} の文字が${count}字ある (上限${max}字)。説明を足さない`);
   }
 }
@@ -173,7 +188,7 @@ for (const m of html.matchAll(/<button class="ans[^>]*>([\s\S]*?)<\/button>/g)) 
   if (/aria-label=/.test(m[0])) fail('index.html', '○ × △ に aria-label を重ねない (見えている名前を読み上げに使う)');
 }
 
-for (const m of html.matchAll(/<(button|h1|h2|h3|label|dt|li|time|small|p class="(?:crowd|stats|label|about-use|say-line|from|memo)[^"]*")[^>]*>([\s\S]*?)<\/(?:button|h1|h2|h3|label|dt|li|time|small|p)>/g)) {
+for (const m of html.matchAll(/<(button|h1|h2|h3|label|dt|li|time|small|p class="(?:crowd|stats|label|say-line|from|memo)[^"]*")[^>]*>([\s\S]*?)<\/(?:button|h1|h2|h3|label|dt|li|time|small|p)>/g)) {
   const text = m[2].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
   // 2文をつなぐ句点は残してよい。末尾だけを見る
   if (text) checkCopy('index.html', text, { short: true });

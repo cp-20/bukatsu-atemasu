@@ -10,6 +10,7 @@ import { CLUBS } from '../public/data.js';
 const FONTS = [
   { src: 'KleeOne-SemiBold.ttf', dir: 'kleeone', name: 'klee', license: 'KleeOne-OFL.txt' },
   { src: 'ZenKurenaido-Regular.ttf', dir: 'zenkurenaido', name: 'kurenaido', license: 'ZenKurenaido-OFL.txt' },
+  { src: 'NotoEmoji[wght].ttf', dir: 'notoemoji', license: 'NotoEmoji-OFL.txt' },
 ];
 const CACHE = '.cache/fonts';
 const OUT = 'public/fonts';
@@ -23,16 +24,21 @@ async function fetchTo(url, path) {
 }
 
 const chars = usedChars();
+const single = usedChars('.', true).kurenaido;
 let css = readFileSync('public/style.css', 'utf8');
 let html = readFileSync('public/index.html', 'utf8');
 
 for (const font of FONTS) {
   const src = `${CACHE}/${font.src}`;
   const license = `${CACHE}/${font.license}`;
-  if (!existsSync(src)) await fetchTo(`https://raw.githubusercontent.com/google/fonts/main/ofl/${font.dir}/${font.src}`, src);
+  if (!existsSync(src)) await fetchTo(`https://raw.githubusercontent.com/google/fonts/main/ofl/${font.dir}/${encodeURIComponent(font.src)}`, src);
   if (!existsSync(license)) await fetchTo(`https://raw.githubusercontent.com/google/fonts/main/ofl/${font.dir}/OFL.txt`, license);
 
   copyFileSync(license, `${OUT}/${font.license}`);
+  if (!font.name) continue; // 共有画像専用。画面用のwoff2は作らない。
+  if (font.name === 'kurenaido') {
+    execFileSync('python3', ['-I', 'scripts/lib/subset.py', src, 'src/kurenaido-single.woff2', single], { input: '[]' });
+  }
   for (const name of [font.name, font.name + '-cover']) {
     const path = `${OUT}/${name}.woff2`;
     const text = chars[name];
@@ -53,6 +59,6 @@ for (const font of FONTS) {
   }
 }
 
-writeFileSync(`${OUT}/charset.txt`, JSON.stringify(chars, null, 2) + '\n');
+writeFileSync(`${OUT}/charset.txt`, JSON.stringify({ ...chars, single }, null, 2) + '\n');
 writeFileSync('public/style.css', css);
 writeFileSync('public/index.html', html);

@@ -25,10 +25,27 @@ const SUFFIXES = AFFIX('部 クラブ 同好会 愛好会 研究会 研究部 �
   + '短距離 長距離 でした です だった だよ に入ってた に入っていた に入ってました に入っていました にいた にいました をやってた をやっていた をしてた をしていた');
 const SPLIT = /[()[\]{}<>「」『』【】/|,、。;:=→兼&+]/;
 
+// 途中に出てきた短い名前で別の部活にまとめないように、照合には活動名全体を使う。
+export function activityKey(input) {
+  const text = input?.normalize('NFKC').trim();
+  if (!text || !/^[\p{sc=Han}\p{sc=Katakana}\p{sc=Hiragana}ーa-zA-Z0-9]+$/u.test(text)) return '';
+  return fold(text.replace(/(?:同好会|愛好会|クラブ|サークル|部)$/u, ''));
+}
+
+// 辞書にない部名の候補。人名だけに見える短い漢字列、団体名、連絡先や文は候補にしない。
+export function proposalName(input) {
+  const text = input.normalize('NFKC').trim();
+  const base = text.replace(/(?:同好会|愛好会|クラブ|サークル|部)$/u, '');
+  if (!/^[\p{sc=Han}\p{sc=Katakana}\p{sc=Hiragana}ー]{2,10}$/u.test(base)) return '';
+  if (!/[^ー].*[^ー]/u.test(base) || /(..?)\1\1|部|学校|中学|高校|市立|県立|都立|私立|学園|先生|顧問|株式会社|住所|連絡|電話|名前|クン$|サン$|チヤン$|死ネ|シネシネ|殺ス|バカ|馬鹿|ウンコ|セツクス|チンコ|マンコ|エロ|イジメ|自殺|差別|宣伝|広告/.test(fold(base))) return '';
+  if (/^\p{sc=Han}{2,4}$/u.test(base) && !/(研究|楽|球|道|術|科学|技|学|芸|操|劇|舞|走|泳|競技|棋|画|詩|工作|工房|制作|創作|文化|活動|観察|同好|演奏)$/.test(base)) return '';
+  return base + '部';
+}
+
 /** その部活を指す名前の一覧 (名前・読み・別の呼び名)。 */
 export function nameKeys(club) {
   const name = fold(club.name);
-  return [...new Set([name, name.replace(/部$/, ''), fold(club.kana), ...(club.aliases ?? []).map(fold)])];
+  return [...new Set([name, name.replace(/部$/, ''), ...(club.kana ? [fold(club.kana)] : []), ...(club.aliases ?? []).map(fold)])];
 }
 
 function tablesOf(clubs, nearRows) {
@@ -62,11 +79,12 @@ function variants(text) {
  * 返す関数は、名前を受けとって { ids, same } を返す。ids は clubs の添字。
  * same が true なら、その部活の名前か別の呼び名 (ids は1つ)。
  * false なら収録していない名前で、ids は近い部活の候補。どれにするかは、呼ぶ側が回答から決める。
- * @returns {(text: string) => { ids: number[], same: boolean } | null}
+ * exactOnly なら、文中の部分一致と近い部活は探さない。
+ * @returns {(text: string, exactOnly?: boolean) => { ids: number[], same: boolean } | null}
  */
 export function makeFinder(clubs, nearRows) {
   let tables;
-  return (text) => {
+  return (text, exactOnly = false) => {
     const { same, near, inside } = (tables ??= tablesOf(clubs, nearRows));
     const whole = fold(text);
     // かっこや区切りの外に書いた名前を先に読む
@@ -78,6 +96,7 @@ export function makeFinder(clubs, nearRows) {
     // 1. 収録している名前そのもの
     const named = exact(same);
     if (named) return { ids: named, same: true };
+    if (exactOnly) return null;
     // 2. 文の中に入っている名前。長い名前の中にある短い名前 (ハンドベルの「ハンド」) は数えない
     const hits = inside.filter(({ key }) => whole.includes(key));
     const alone = hits.filter(({ key }) => !hits.some((other) => other.key.length > key.length && other.key.includes(key)));

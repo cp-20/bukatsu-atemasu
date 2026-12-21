@@ -1,5 +1,6 @@
 // 仮想の回答者に遊ばせて、的中率と質問数を測る。テストと scripts/simulate.mjs が使う。
-import { Game, YES, NO, UNK, mulberry32 } from '../../public/engine.js';
+import { Game, buildModel, YES, NO, UNK, mulberry32 } from '../../public/engine.js';
+import { addToTally, emptyTally } from '../../src/worker.js';
 
 /** 標準正規乱数 (Box-Muller)。 */
 export function gauss(rng) {
@@ -17,7 +18,6 @@ const sigmoid = (x) => 1 / (1 + Math.exp(-x));
  * unk: 「わからない」と答える割合。
  */
 export function playOnce(model, data, truth, rng, { noise = 0, unk = 0, recent = [] } = {}) {
-  const game = new Game(model, rng, recent);
   const shifted = new Map();
   const truthP = (q) => {
     const base = data.QUESTIONS[q].p[truth];
@@ -25,15 +25,23 @@ export function playOnce(model, data, truth, rng, { noise = 0, unk = 0, recent =
     if (!shifted.has(q)) shifted.set(q, sigmoid(logit(base) + noise * gauss(rng)));
     return shifted.get(q);
   };
-  for (;;) {
-    if (game.state === 'ask') {
-      const q = game.question;
-      game.answer(rng() < unk ? UNK : rng() < truthP(q) ? YES : NO);
-    } else if (game.state === 'guess') {
-      game.confirm(game.guess === truth);
-    } else break;
+  return finishGame(new Game(model, rng, recent), truth, (q) => rng() < unk ? UNK : rng() < truthP(q) ? YES : NO);
+}
+
+export function finishGame(game, truth, answer) {
+  while (game.state === 'ask' || game.state === 'guess') {
+    if (game.state === 'ask') game.answer(answer(game.question));
+    else game.confirm(game.guess === truth);
   }
   return game;
+}
+
+/** 正解を教えてもらえた1回を、本番と同じ集計に渡す。未出題の答えは使わない。 */
+export function recordGame(tally, game, truth) {
+  const { clubs, questions } = game.model;
+  const [g1, g2] = game.guesses.map((c) => clubs[c].id);
+  const answers = game.answers.map(({ q, a }) => [questions[q].id, a]);
+  addToTally(tally, { g1, g2, hit: game.hit, truth: clubs[truth].id, answers: JSON.stringify(answers) });
 }
 
 /** 部活ごとに n 人ずつ遊ばせた集計。全体の値は事前確率で重みづけする。 */
@@ -75,20 +83,60 @@ export function simulate(model, data, rng, { n = 300, noise = 0, unk = 0 } = {})
   return { rows, hit1: avg('hit1'), hit12: avg('hit12'), asked: avg('asked'), asked1: avg('asked1'), top8 };
 }
 
+function pickClub(prior, rng) {
+  let t = rng();
+  for (let i = 0; i < prior.length; i++) {
+    t -= prior[i];
+    if (t <= 0) return i;
+  }
+  return prior.length - 1;
+}
+
+/** 学習前後で同じ人に同じ答えを返してもらう。集計するのは別の人に実際に聞いた分だけ。 */
+export function simulateLearning(data, { n = 4000, seed = 31, checkpoints = [0, 2000, 12000] } = {}) {
+  const rng = mulberry32(seed);
+  // 手で置いた表のずれを全員に共通にし、約2割の質問は半数が△を返すと仮定する。
+  const rates = data.QUESTIONS.map(({ p }) => ({
+    unk: rng() < 0.2 ? 0.5 : 0.04,
+    yes: p.map((v) => sigmoid(logit(v) + 1.4 * gauss(rng))),
+  }));
+  const tally = emptyTally();
+  let model = buildModel(data);
+  const prior = model.prior;
+  function person(i) {
+    // 出題と回答の乱数を分け、出題順が変わってもその人の経験は同じにする。
+    const random = mulberry32(i * 7639 + seed * 837);
+    const truth = pickClub(prior, random);
+    const answers = Int8Array.from(rates, ({ unk, yes }) => random() < unk ? UNK : random() < yes[truth] ? YES : NO);
+    return { truth, answers, order: i * 9347 + seed };
+  }
+  const run = ({ truth, answers, order }) => finishGame(new Game(model, mulberry32(order)), truth, (q) => answers[q]);
+  const heldOut = Array.from({ length: n }, (_, i) => person(1_000_000 + i));
+  return checkpoints.map((trained) => {
+    while (tally.n < trained) {
+      const player = person(tally.n + 1);
+      recordGame(tally, run(player), player.truth);
+      if (tally.n % 1000 === 0 || tally.n === trained) model = buildModel(data, tally);
+    }
+    let first = 0, solved = 0, asked = 0, skipped = 0;
+    for (const player of heldOut) {
+      const game = run(player);
+      if (game.hit === 1) first++;
+      if (game.hit) solved++;
+      asked += game.answers.length;
+      skipped += game.answers.filter(({ a }) => a === UNK).length;
+    }
+    return { trained, hit1: first / n, hit12: solved / n, asked: asked / n, skipped: skipped / n };
+  });
+}
+
 /** 回答者を人数比に合わせて選び、1回目の判定までの並びを比べる。 */
 export function orderStats(model, n = 3000, seed = 12345) {
   const rng = mulberry32(seed);
   // 追試や「もう一度」の計測を足しても、記憶なしの比較には同じ乱数列を使う。
   const replay = mulberry32(seed + 1);
   const retry = mulberry32(seed + 2);
-  function pickTruth() {
-    let t = rng();
-    for (let i = 0; i < model.C; i++) {
-      t -= model.prior[i];
-      if (t <= 0) return i;
-    }
-    return model.C - 1;
-  }
+  const pickTruth = () => pickClub(model.prior, rng);
   function play(truth, random, recent) {
     const game = new Game(model, () => random(), recent);
     const ask = () => {

@@ -1,145 +1,124 @@
-// 共有画像に、その人の ○ × △ の並びを書きこむ。Worker と、画像を作るスクリプトの両方が使う。
-//
-// 部活ごとの画像は、上の部分 (見出し・部活の名前・判子) を先に作って圧縮しておく (public/og/<id>.top)。
-// 共有されたときは、下の帯 (解答欄) だけをその場で描いて圧縮し、上の部分のうしろにつなぐ。
-// PNG の中身は zlib の1本の流れで、上の部分を「全消去 (full flush)」で終えておくと、別に圧縮した続きをそのままつなげる。
-// 画像を展開も描き直しもしないので、ライブラリが要らず、計算は帯のぶん (数ミリ秒) だけで済む。
+// 一覧にない部活も同じ紙面に描く。描画用の書体とWasmは画像を作るWorkerだけが使う。
+import stamps from './stamps.json' with { type: 'json' };
+import { CARD, escapeHtml } from './metadata.js';
 
-/** 画像の寸法と、帯の中の解答欄の置き場所。scripts/og/template.html と合わせる。 */
-export const CARD = {
-  width: 1200,
-  height: 630,
-  bandY: 512, // ここから下が帯。上の部分は、この行より下に何も描かない
-  x: 72, // 解答欄の左端
-  y: 530, // 解答欄の上端
-  cell: 56, // ます1つの幅と高さ (線の中心から中心まで)
-  line: 2,
-  paper: [243, 238, 225],
-  rule: [172, 168, 158], // 紙の上に、墨を34%で重ねた色
-  red: [199, 40, 30],
-};
+const red = '#c7281e';
+const pens = [
+  'M36.5 10.5C30 17 18 30 10.5 38.2M11 10C18 17.5 30.5 30.5 37.5 37.8',
+  'M23 41.5C13 41.8 6.2 33.5 6.6 23.6 7 13.5 14.5 6.4 24.6 6.6 34.6 6.8 41.8 14.4 41.4 24.4 41 34.2 33.2 41.6 23.6 41.2 21.5 41.1 19.8 40.6 18.4 39.9',
+  'M24.6 7.2C19 17.5 12.8 28.6 7.4 38.6 18.5 38.2 30 38.4 41.2 38.2 35.4 28 29.6 17.4 23.4 6.4',
+];
 
-const SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
-const CRC_TABLE = new Uint32Array(256).map((_, n) => {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  return c >>> 0;
-});
-
-export function crc32(bytes) {
-  let c = 0xffffffff;
-  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
+function answer(mark, i, marks) {
+  const size = marks.length > 18 ? 44 : 56;
+  const inset = (size - 32) / 2 + 1;
+  return `<g transform="translate(${72 + i * size} ${530 + (56 - size) / 2})">
+    <rect x="1" y="1" width="${size}" height="${size}" stroke="#aca89e" stroke-linejoin="miter" stroke-width="2"/>
+    <path d="${pens[mark]}" transform="translate(${inset} ${inset}) scale(.666667)" stroke="${red}" stroke-width="6"/>
+  </g>`;
 }
 
-/** zlib の検査値。state に前の部分までの値を渡すと、続きから計算する。 */
-export function adler32(bytes, state = 1) {
-  let a = state & 0xffff;
-  let b = state >>> 16;
-  for (let i = 0; i < bytes.length; ) {
-    // あふれる前に余りを取る (5552 は、32ビットに収まる最大の区切り)
-    const end = Math.min(i + 5552, bytes.length);
-    for (; i < end; i++) {
-      a += bytes[i];
-      b += a;
-    }
-    a %= 65521;
-    b %= 65521;
-  }
-  return ((b << 16) | a) >>> 0;
+function verdict(name) {
+  if (!name) return '<text x="72" y="297" font-size="74">追試まで、</text><text x="72" y="409" font-size="74">逃げ切った。</text>';
+  // 全角で最大780px。英数字のぶんだけ下線も縮める。
+  const units = [...name].reduce((n, ch) => n + (/[a-z0-9]/i.test(ch) ? 0.6 : 1), 0);
+  const size = Math.min(188, Math.floor(780 / units));
+  const underline = 345 + size * 0.48;
+  return `<text x="72" y="211" font-size="46">あなたは中学のとき、</text>
+    <text x="72" y="${332 + size * 0.36}" font-family="Zen Kurenaido" font-size="${size}" fill="${red}" stroke="${red}" stroke-width="${size * 0.02}">${escapeHtml(name)}</text>
+    <path transform="translate(60 ${underline - 14}) scale(${(units * size + 24) / 200} 2.33)" d="M3 7C40 3.5 90 9.5 140 6 162 4.5 182 6.5 197 5" fill="none" stroke="${red}" stroke-width="3.5"/>
+    <text x="72" y="490" font-size="46">でしたね</text>`;
 }
 
-export function concat(...parts) {
-  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
-  let at = 0;
-  for (const part of parts) {
-    out.set(part, at);
-    at += part.length;
-  }
-  return out;
+export function composeCard(env, url, name, marks) {
+  return render(env, url, name ? ['print', 'hand'] : ['print'], `
+    ${verdict(name)}
+    <image x="880" y="204" width="268" height="268" xlink:href="data:image/png;base64,${name ? stamps.hit : stamps.miss}"/>
+    <g fill="none">${[...marks].map(answer).join('')}</g>`);
 }
 
-/** PNG のチャンク (長さ・種類・中身・検査値)。 */
-export function chunk(type, data) {
-  const out = new Uint8Array(12 + data.length);
-  const view = new DataView(out.buffer);
-  view.setUint32(0, data.length);
-  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
-  out.set(data, 8);
-  view.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
-  return out;
-}
+const emoji = /[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}\u20E3]/u;
 
-/**
- * 上の部分のファイルを作る。filtered は、行ごとのフィルターの印を付けた画素 (bandY 行ぶん)、
- * deflated は、それを full flush で終えた生の deflate。末尾の4バイトに、ここまでの検査値を付ける。
- */
-export function packTop(filtered, deflated) {
-  const header = new Uint8Array(13);
-  const view = new DataView(header.buffer);
-  view.setUint32(0, CARD.width);
-  view.setUint32(4, CARD.height);
-  header.set([8, 2, 0, 0, 0], 8); // 8ビットの RGB、インターレースなし
-  const state = new Uint8Array(4);
-  new DataView(state.buffer).setUint32(0, adler32(filtered));
-  // 0x78 0x9c は zlib の見出し (deflate、32KB の窓)
-  return concat(Uint8Array.from(SIGNATURE), chunk('IHDR', header), chunk('IDAT', concat(Uint8Array.of(0x78, 0x9c), deflated)), state);
-}
-
-async function deflateRaw(bytes) {
-  const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
-}
-
-/**
- * 帯の画素。紙の色の上に、答えの数だけますを引き、赤ペンの印を置く。
- * sprites は { size, 0, 1, 2 }。印ごとの、濃さだけの絵 (size × size バイト)。
- */
-export function drawBand(marks, sprites) {
-  const { width, height, bandY, x, y, cell, line, paper, rule, red } = CARD;
-  const stride = 1 + width * 3; // 行の先頭に、フィルターの印 (0 = そのまま) が1バイト付く
-  const rows = height - bandY;
-  const row = new Uint8Array(stride);
-  for (let i = 0; i < width; i++) row.set(paper, 1 + i * 3);
-  const band = new Uint8Array(stride * rows);
-  for (let r = 0; r < rows; r++) band.set(row, r * stride);
-
-  const top = y - bandY;
-  const fill = (left, up, w, h, color) => {
-    for (let r = up; r < up + h; r++) for (let c = left; c < left + w; c++) band.set(color, r * stride + 1 + c * 3);
-  };
-  const n = marks.length;
-  fill(x, top, n * cell + line, line, rule);
-  fill(x, top + cell, n * cell + line, line, rule);
-  for (let i = 0; i <= n; i++) fill(x + i * cell, top, line, cell + line, rule);
-
-  const inset = (cell + line - sprites.size) / 2;
-  for (let i = 0; i < n; i++) {
-    const mask = sprites[marks[i]];
-    for (let r = 0; r < sprites.size; r++) {
-      for (let c = 0; c < sprites.size; c++) {
-        const alpha = mask[r * sprites.size + c];
-        if (!alpha) continue;
-        const at = (top + inset + r) * stride + 1 + (x + i * cell + inset + c) * 3;
-        for (let k = 0; k < 3; k++) band[at + k] = Math.round(paper[k] + ((red[k] - paper[k]) * alpha) / 255);
+// 1〜5行を試す。単語の途中や句読点の直前を避け、行の長さをそろえる。
+export function layoutPost(text) {
+  const parts = Array.from(new Intl.Segmenter('ja').segment(text));
+  const chars = parts.map((part) => part.segment);
+  const words = new Intl.Segmenter('ja', { granularity: 'word' });
+  const breaks = new Set(Array.from(words.segment(text), (part) => part.index));
+  const width = [0];
+  for (const ch of chars) width.push(width.at(-1) + (emoji.test(ch) ? 1.3 : /^[a-z0-9 ]$/.test(ch) ? 0.67 : 1));
+  let best;
+  for (let count = 1; count <= Math.min(5, chars.length); count++) {
+    const lines = [];
+    let start = 0, longest = 0;
+    for (let left = count; left > 0; left--) {
+      const target = (width.at(-1) - width[start]) / left;
+      let end = chars.length, score = Infinity;
+      for (let i = start + 1; left > 1 && i <= chars.length - left + 1; i++) {
+        const before = chars[i - 1], after = chars[i];
+        let cost = Math.abs(width[i] - width[start] - target);
+        if (/[、。!?」』)】ぁぃぅぇぉゃゅょっァィゥェォャュョッー]/.test(after) || /[「『(【]/.test(before)) cost += 20;
+        if (!breaks.has(parts[i].index)) cost += 3;
+        if (/[、。!?」』 ]/.test(before)) cost -= 2;
+        else if (/[はをがにでとのもて]/.test(before)) cost -= 0.7;
+        if (cost < score) { score = cost; end = i; }
       }
+      lines.push(chars.slice(start, end).join(''));
+      longest = Math.max(longest, width[end] - width[start]);
+      start = end;
     }
+    const size = Math.floor(Math.min(96, 1040 / longest, 324 / (1 + (count - 1) * 1.32)));
+    if (!best || size > best.size * 1.15) best = { lines, size };
   }
-  return band;
+  return best;
 }
 
-/** 上の部分 (packTop の出力) に、答えの並びを描いた帯をつないで、1枚の PNG にする。 */
-export async function composeCard(top, marks, sprites) {
-  const head = top.subarray(0, top.length - 4);
-  const state = new DataView(top.buffer, top.byteOffset + top.length - 4, 4).getUint32(0);
-  const band = drawBand(marks, sprites);
-  const tail = new Uint8Array(4);
-  new DataView(tail.buffer).setUint32(0, adler32(band, state));
-  return concat(head, chunk('IDAT', concat(await deflateRaw(band), tail)), chunk('IEND', new Uint8Array(0)));
+export function composePostCard(env, url, heading, text) {
+  const { lines, size } = layoutPost(text);
+  const titleSize = Math.min(64, Math.floor(1040 / [...heading].length));
+  const end = 72 + titleSize * [...heading].length;
+  const top = 414 - (lines.length - 1) * size * 0.66 + size * 0.36;
+  const faces = ['print', 'hand'];
+  if (emoji.test(text)) faces.push('emoji');
+  return render(env, url, faces, `
+    <g font-family="Zen Kurenaido">
+      <text x="72" y="210" font-size="${titleSize}" fill="${red}" stroke="${red}" stroke-width="1.4">${escapeHtml(heading)}</text>
+      <path d="M70 228 Q${end / 2} 232 ${end} 226" fill="none" stroke="${red}" stroke-width="4"/>
+      <g font-size="${size}" stroke="#23201b" stroke-width="${size * 0.014}">
+        ${lines.map((line, i) => `<text x="72" y="${top + size * i * 1.32}">${escapeHtml(line)}</text>`).join('')}
+      </g>
+    </g>`);
 }
 
-/** card-sprites.json (base64) を、描くときの形に直す。 */
-export function loadSprites(json) {
-  const bytes = (text) => Uint8Array.from(atob(text), (ch) => ch.charCodeAt(0));
-  return { size: json.size, 0: bytes(json[0]), 1: bytes(json[1]), 2: bytes(json[2]) };
+// 画像用の書体はゲーム本体と分けて必要なときだけ読む。
+const cardFonts = new Map();
+async function cardFont(env, url, face) {
+  if (!cardFonts.has(face)) {
+    const res = await env.ASSETS.fetch(new Request(new URL(`/og/${face}.ttf`, url)));
+    if (!res.ok) throw new Error('書体を読み込めません: ' + face);
+    cardFonts.set(face, new Uint8Array(await res.arrayBuffer()));
+  }
+  return cardFonts.get(face);
+}
+
+async function render(env, url, faces, content) {
+  const [{ Resvg }, ...fonts] = await Promise.all([
+    import('@cf-wasm/resvg'), ...faces.map((face) => cardFont(env, url, face)),
+  ]);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${CARD.width}" height="${CARD.height}"
+    font-family="Klee One" fill="#23201b" stroke-linecap="round" stroke-linejoin="round">
+    <rect width="100%" height="100%" fill="#f3eee1"/>
+    <text x="72" y="86" font-size="34" letter-spacing="1.36">中学の部活、当てます</text>
+    <path d="M72 116h1056v5H72zM72 127h1056v2H72z"/>
+    ${content}
+  </svg>`;
+  const doc = await Resvg.async(svg, { font: { fontBuffers: fonts, loadSystemFonts: false } });
+  let rendered;
+  try {
+    rendered = doc.render();
+    return rendered.asPng();
+  } finally {
+    rendered?.free();
+    doc.free();
+  }
 }

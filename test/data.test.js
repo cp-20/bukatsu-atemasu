@@ -6,13 +6,13 @@ import { CLUBS, QUESTIONS, DATA_VERSION, plain } from '../public/data.js';
 const priorSum = CLUBS.reduce((a, c) => a + c.prior, 0);
 const prior = CLUBS.map((c) => c.prior / priorSum);
 
-test('従来の記録を引き継ぎ、50種類以上の部活から選べる', () => {
+test('従来の記録を引き継ぎ、80種類以上の部活から選べる', () => {
   const ids = new Set(CLUBS.map((c) => c.id));
   for (const id of [
     'yakyu', 'softball', 'soccer', 'basket', 'volley', 'tennis', 'takkyu', 'badminton', 'rikujo', 'suiei',
     'kendo', 'judo', 'handball', 'suisogaku', 'bijutsu', 'gassho', 'kagaku', 'pc', 'kateika', 'engeki', 'sado', 'kitaku',
   ]) assert.ok(ids.has(id), `記録済みの部活がない ${id}`);
-  assert.ok(ids.size >= 50);
+  assert.ok(ids.size >= 80);
   assert.ok(Math.abs(priorSum - 1) < 1e-9, 'prior の合計は1');
 });
 
@@ -33,10 +33,9 @@ test('割合の表は、知らない部活、同じ部活の二重指定、既�
   assert.deepEqual(example.p, CLUBS.map((c) => ['tennis', 'pc'].includes(c.id) ? 0.95 : c.kind === 'undo' ? 0.02 : c.kind === 'bunka' ? 0.03 : 0.04));
 });
 
-test('共有画像は全ての部活と表紙と外れのぶんだけある', () => {
-  const images = readdirSync('public/og').filter((name) => name.endsWith('.png'));
-  const expected = ['default', 'miss', ...CLUBS.map((c) => c.id)].map((id) => id + '.png');
-  assert.deepEqual(images.sort(), expected.sort());
+test('静的な共有画像はトップだけにする', () => {
+  const images = readdirSync('public/og').filter((name) => /\.(png|top)$/.test(name));
+  assert.deepEqual(images, ['default.png']);
 });
 
 test('部活の定義がそろっている', () => {
@@ -62,6 +61,7 @@ test('読みが重ならず、分類のない部活は3つまで', () => {
 });
 
 test('質問の形式が正しい', () => {
+  assert.ok(QUESTIONS.length >= 600);
   assert.equal(new Set(QUESTIONS.map((q) => q.id)).size, QUESTIONS.length, 'id が重複している');
   assert.equal(new Set(QUESTIONS.map((q) => plain(q.q))).size, QUESTIONS.length, '同じ質問が2つある');
   assert.equal(new Set(QUESTIONS.map((q) => q.k)).size, QUESTIONS.length, '決め手の言い方が重複している');
@@ -82,11 +82,20 @@ test('質問の形式が正しい', () => {
 test('何を指すのかが決まらない言い方で聞かない', () => {
   // 「何かをとってきた」「使うものを並べた」のようにぼかすと、その部活でない人が「いいえ」と言いきれない。
   // 「もの」「何か」を使う質問は、文の中で何を指すかが決まっているものだけを、確かめたうえでここに並べる
-  const reviewed = new Set(['sakuhin', 'taberu', 'shinguard', 'oneglove', 'waitsignal', 'sideline', 'stagefloor', 'byline', 'carryhome',
-    'trial', 'grow', 'round', 'roof', 'behind', 'wet', 'ontrack', 'display']);
+  const reviewed = new Set(['sakuhin', 'taberu', 'oneglove', 'waitsignal', 'stagefloor', 'byline', 'carryhome',
+    'trial', 'round', 'roof', 'behind', 'wet', 'ontrack', 'display']);
   const vague = QUESTIONS.filter((q) => /もの|何か|なにか|どこか|あれこれ/.test(plain(q.q)) && !reviewed.has(q.id));
   assert.deepEqual(vague.map((q) => `${q.id}: ${plain(q.q)}`), []);
   for (const id of reviewed) assert.ok(QUESTIONS.some((q) => q.id === id), `${id}: 無くなった質問が、確かめた一覧に残っている`);
+});
+
+test('「部活で自分はどうだったか」で答えられる経験を聞く', () => {
+  // 「〜すると、〜になった」は、部活と関係なく成り立つ話になりやすい。
+  // 自分の背と道具の長さの比較、競技ごとに違う反則の経験は答えが分かれる。
+  const reviewed = new Set(['taller', 'kick']);
+  const conditional = QUESTIONS.filter(({ q }) => /[るすくぐうつぶむぬ]と、|から見(ると|れば)|何度.*ても、/.test(plain(q)));
+  assert.deepEqual(conditional.filter(({ id }) => !reviewed.has(id)).map(({ id, q }) => `${id}: ${plain(q)}`), []);
+  for (const id of reviewed) assert.ok(conditional.some((q) => q.id === id), `${id}: 確認が不要になった質問`);
 });
 
 test('聞いただけで答えが透ける質問がない', () => {
@@ -104,14 +113,42 @@ test('聞いただけで答えが透ける質問がない', () => {
   }
 });
 
-test('どの2つの部活も、はっきり答えが分かれる質問が2問以上ある', () => {
+test('どの部活にも男女比を聞かずに他の部と区別できる質問が6組以上ある', () => {
   for (let a = 0; a < CLUBS.length; a++) {
     for (let b = a + 1; b < CLUBS.length; b++) {
-      const distinct = QUESTIONS.filter((q) => Math.abs(q.p[a] - q.p[b]) >= 0.4);
-      assert.ok(distinct.length >= 2, `${CLUBS[a].name} と ${CLUBS[b].name} を分ける質問が${distinct.length}問しかない`);
-      const groups = new Set(distinct.filter((q) => q.x !== 'gender').map((q) => q.x ?? q.id));
-      assert.ok(groups.size >= 2, `${CLUBS[a].name} と ${CLUBS[b].name} を男女比以外の2問で区別できない`);
+      const distinct = QUESTIONS.filter((q) => q.x !== 'gender' && Math.round(Math.abs(q.p[a] - q.p[b]) * 100) >= 40);
+      const groups = new Set(distinct.map((q) => q.x ?? q.id));
+      assert.ok(groups.size >= 6, `${CLUBS[a].name} と ${CLUBS[b].name} を分ける質問が${groups.size}組しかない`);
     }
+  }
+});
+
+test('具体的な経験の割合が、その前提となる経験の割合を超えない', () => {
+  const byId = new Map(QUESTIONS.map((q) => [q.id, q]));
+  for (const [id, prerequisite] of Object.entries({
+    rightleft: 'racket', bank: 'shoot', rebound: 'shoot', knee: 'seiza', circlepart: 'gakufu', openbook: 'gakufu',
+    doubles: 'kojin', inputcode: 'kikai', trialrun: 'kikai', gut: 'racket', heat: 'hi',
+    headguard: 'bougu', tie: 'bougu', ringing: 'bougu',
+  })) assert.equal(byId.get(id).implies, prerequisite, id);
+  for (const detail of QUESTIONS.filter((q) => q.implies)) {
+    const required = byId.get(detail.implies);
+    assert.ok(required && required !== detail && !required.implies, detail.id);
+    assert.ok(!detail.x || required.x !== detail.x, `${detail.id}: 同じ組にすると前提が○でも詳しく聞けない`);
+    for (const [i, club] of CLUBS.entries()) {
+      assert.ok(detail.p[i] <= required.p[i], `${club.name} で ${detail.id} が ${required.id} より多い`);
+    }
+  }
+});
+
+test('背番号と帽子の番号を区別し、特定の班や種目だけの活動を部員全員の経験とみなさない', () => {
+  const rate = (club, question) => QUESTIONS.find((q) => q.id === question).p[CLUBS.findIndex((c) => c.id === club)];
+  assert.ok(rate('waterpolo', 'cap') > 0.9 && rate('waterpolo', 'sebango') < 0.4);
+  assert.ok(rate('naginata', 'bougu') < rate('naginata', 'suburi'));
+  for (const [club, shared, specific] of [
+    ['tetsudo', 'destinations', 'railphoto'], ['tetsudo', 'destinations', 'miniature'],
+    ['seibutsu', 'guidebook', 'feed'], ['hoso', 'mic', 'sportsphoto'],
+  ]) {
+    assert.ok(rate(club, shared) - rate(club, specific) >= 0.2, `${club}: ${shared} と ${specific}`);
   }
 });
 

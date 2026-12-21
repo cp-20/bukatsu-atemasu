@@ -2,11 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as data from '../public/data.js';
 import { buildModel, mulberry32, YES, NO } from '../public/engine.js';
-import { simulate, orderStats } from '../scripts/lib/sim.mjs';
+import { simulate, simulateLearning, orderStats } from '../scripts/lib/sim.mjs';
 
 // 仮想の回答者での値。実際の人での的中率ではない (それは記録した回答で測る)。
 // ここで守るのは「質問を直したら当たらなくなった・質問数が伸びた」に気づくこと。
 const model = buildModel(data);
+
+test('質問ごとに答えやすさが違うとき、学習に使っていない人にも少ない質問で当てられる', () => {
+  const [before, after] = simulateLearning(data, { n: 800, checkpoints: [0, 2000] });
+  assert.ok(after.skipped < before.skipped, '△が減る');
+  assert.ok(after.asked < before.asked, '判定までの質問が減る');
+  assert.ok(after.hit1 > before.hit1 && after.hit12 >= before.hit12, '初回の的中率が上がり、追試込みでも下がらない');
+});
 
 test('雑談から入り、別の人にも「もう一度」にも同じ並びを出しすぎない', () => {
   const { positions, direct, first, fresh, again, sameTopic, longNo } = orderStats(model);

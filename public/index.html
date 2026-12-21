@@ -3,26 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>中学の部活、当てます</title>
-<meta name="description" content="質問に ○ × で答えるだけで、中学のときの部活を言い当てます。校名も名前も聞きません。">
 <meta name="theme-color" content="#f3eee1">
 <meta name="format-detection" content="telephone=no">
 <!--og-->
-<meta property="og:type" content="website">
-<meta property="og:site_name" content="中学の部活、当てます">
-<meta property="og:title" content="中学の部活、当てます">
-<meta property="og:description" content="質問に ○ × で答えるだけで、中学のときの部活を言い当てます">
-<meta property="og:image" content="/og/default.png">
-<meta name="twitter:card" content="summary_large_image">
+<title>中学の部活、当てます</title>
+<meta name="description" content="放課後の思い出を○×でたどる部活当てゲーム。中学のとき、何部だった？">
 <!--/og-->
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="modulepreload" href="/app.js">
-<link rel="preload" href="/fonts/klee-cover.woff2?v=d3d7cb34" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/fonts/kurenaido-cover.woff2?v=0cd2e420" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/klee-cover.woff2?v=43548619" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/kurenaido-cover.woff2?v=043bfebb" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/style.css">
-<link rel="preload" href="/fonts/klee.woff2?v=77df7f6f" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/fonts/kurenaido.woff2?v=1cf37953" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/klee.woff2?v=5e1926a4" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/kurenaido.woff2?v=a529f146" as="font" type="font/woff2" crossorigin>
 <script>
 {
   // 表紙はすぐに読む。質問の書体は、本体のダウンロードを先に進めてから最初の描画に合わせて読む。
@@ -71,8 +65,7 @@
 <main class="sheet" id="sheet" data-screen="start">
 
   <header class="head">
-    <span class="head-name"><span class="on-start">部活動調査票</span><span class="off-start">中学の部活、当てます</span></span>
-    <time class="head-date" id="date"></time>
+    <span class="on-start">部活動調査票</span><span class="off-start">中学の部活、当てます</span>
   </header>
 
   <!-- 表紙 -->
@@ -80,32 +73,27 @@
     <h1 class="title"><span>中学の部活、</span><span>当てます</span></h1>
     <p class="from" id="from" hidden></p>
 
-    <!-- 飾りの解答欄。質問と同じ15問ぶんのますに、赤ペンの ○ × △ が書きこまれ、最後に見本の判子が押される (app.js)。番号は CSS が振る -->
+    <!-- 共有された表紙には、その回の ○ × △ を並べる。番号は CSS が振る -->
     <div class="sample" aria-hidden="true">
       <ol class="sample-cells" id="sample">
         <li></li><li></li><li></li><li></li><li></li>
         <li></li><li></li><li></li><li></li><li></li>
         <li></li><li></li><li></li><li></li><li></li>
       </ol>
-      <svg class="sample-stamp" id="sample-stamp" viewBox="0 0 120 64" hidden>
-        <g filter="url(#ink)">
-          <rect x="3" y="3" width="114" height="58" rx="5" fill="none" stroke="currentColor" stroke-width="4"/>
-          <rect x="9" y="9" width="102" height="46" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
-          <text class="sample-word" x="61" y="44" text-anchor="middle">見本</text>
-        </g>
-      </svg>
     </div>
 
     <div class="foot">
       <button class="btn btn-primary" id="start" type="button">はじめる</button>
       <p class="crowd" id="crowd" hidden></p>
-      <button class="textlink center" id="about-open" type="button">このゲームについて</button>
+      <nav class="links" aria-label="ゲームについて">
+        <button class="textlink" id="about-open" type="button" aria-haspopup="dialog">遊び方</button>
+      </nav>
       <noscript><p class="crowd">JavaScript を有効にすると遊べます</p></noscript>
     </div>
   </section>
 
   <!-- 問題と判定。解答欄と ○ × は、最後まで同じ場所にある -->
-  <section class="screen exam" data-name="exam" hidden>
+  <section class="screen exam" data-name="exam" data-nosnippet hidden>
     <ol class="cells" id="cells" aria-label="これまでの答え"></ol>
 
     <div class="stage">
@@ -143,16 +131,17 @@
         <form class="other" id="other">
           <input id="other-input" name="club" type="text" maxlength="16" autocomplete="off" enterkeyhint="done" placeholder="部活の名前" aria-label="部活の名前">
           <button class="btn btn-primary" type="submit">決定</button>
+          <label class="proposal" hidden><input type="checkbox" id="propose">部活名の公開に同意する</label>
         </form>
         <button class="textlink" id="skip" type="button">答えずに終わる</button>
       </div>
 
       <div class="report" id="report" hidden>
-        <section id="clinch-box">
-          <h3 class="label" id="clinch-label">決め手</h3>
+        <section id="clinch-box" hidden>
+          <h3 class="label" id="clinch-label">読み違い</h3>
           <ul class="clinch" id="clinch"></ul>
         </section>
-        <p class="memo" id="memo"></p>
+        <p class="memo" id="memo" aria-live="polite"></p>
       </div>
     </div>
 
@@ -178,10 +167,15 @@
 
     <div class="finish" id="finish" hidden>
       <p class="stats" id="stats" hidden></p>
-      <div class="actions">
-        <a class="btn btn-primary" id="share" target="_blank" rel="noopener">Xで共有</a>
-        <button class="btn" id="again" type="button">もう一度</button>
+      <h2 class="share-title" id="share-title">結果を共有</h2>
+      <div class="actions" role="group" aria-labelledby="share-title">
+        <a class="btn btn-primary" id="share" target="_blank" rel="noopener noreferrer">Xで共有</a>
+        <button class="btn" id="native" type="button" hidden>友達に送る</button>
+        <a class="btn" id="line" target="_blank" rel="noopener noreferrer" hidden>LINEで送る</a>
+        <button class="textlink" id="copy" type="button" aria-live="polite" hidden>リンクをコピー</button>
+        <button class="textlink" id="again" type="button">もう一度</button>
       </div>
+      <section class="thread" id="thread" aria-label="みんなの部活あるある" hidden></section>
     </div>
   </section>
 
@@ -189,22 +183,16 @@
 </div>
 
 <dialog class="about" id="about" aria-labelledby="about-title">
-  <h2 class="about-title" id="about-title">このゲームについて</h2>
-  <h3 class="label">記録するもの</h3>
+  <h2 class="about-title" id="about-title">遊び方</h2>
+  <p class="about-intro">中学の部活を思い出しながら、<br>質問に答えてね。</p>
   <ul class="about-items">
-    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#p-yes"/></svg>質問への答え</li>
-    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#p-yes"/></svg>判定した部活</li>
-    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#p-yes"/></svg>教えてもらった正解</li>
+    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#m-yes"/></svg>はい</li>
+    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#m-no"/></svg>いいえ</li>
+    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#m-unk"/></svg>わからない</li>
   </ul>
-  <h3 class="label">記録しないもの</h3>
-  <ul class="about-items">
-    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#p-no"/></svg>名前</li>
-    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#p-no"/></svg>学校名</li>
-    <li><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#p-no"/></svg>位置情報</li>
-  </ul>
-  <h3 class="label">使いみち</h3>
-  <p class="about-use">次の人の判定を当たりやすくする</p>
-  <form method="dialog"><button class="btn" type="submit">閉じる</button></form>
+  <button class="btn btn-primary" id="about-start" type="button" autofocus>はじめる</button>
+  <form method="dialog"><button class="about-close" type="submit" aria-label="閉じる"><svg viewBox="0 0 48 48" aria-hidden="true"><use href="#p-no"/></svg></button></form>
+  <!--privacy-->
 </dialog>
 
 </body>

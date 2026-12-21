@@ -1,28 +1,26 @@
-// 共有リンクの符号 (public/share.js)。
+// 共有リンクの符号とXの下書き。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as data from '../public/data.js';
 import { mulberry32, LIMITS } from '../public/engine.js';
-import { MARKS, TOKEN, packShare, unpackShare, readShare, slugCode } from '../public/share.js';
+import { MARKS, TOKEN, packShare, unpackShare, slugCode } from '../public/share.js';
+import { xPostUrl } from '../public/sharing.js';
+
+test('Xの下書きでは部活名の記号を保ち、リンクがない場合はタグで終わる', () => {
+  const result = { hit: 0, guesses: ['吹奏楽部', '合唱部'], count: 13, answer: 'C++ & C#部' };
+  const text = '吹奏楽部でも合唱部でもありません。\nC++ & C#部でした。\n\n#中学の部活当てます';
+  const link = 'https://bukatsu.cp20.dev/r/example?via=x';
+  for (const [url, expected] of [['', text], [link, text + '\n' + link]]) {
+    const post = new URL(xPostUrl({ ...result, link: url }));
+    assert.equal(post.hash, '');
+    assert.deepEqual([...post.searchParams], [['text', expected]]);
+  }
+});
 
 const SLUGS = [...data.CLUBS.map((c) => c.id), 'miss'];
 const ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 const rng = mulberry32(7);
 const pick = (chars, length) => Array.from({ length }, () => chars[Math.floor(rng() * chars.length)]).join('');
-
-test('出回ったリンクが読めなくならないよう、符号の形を変えない', () => {
-  // ここが落ちたら、share.js の定数か並べ方を変えている。もとに戻す (部活の id を変えたときも落ちる)
-  for (const [slug, marks, token] of [
-    ['takkyu', '10210011', 'Gy9o2G9YFU'],
-    ['takkyu', '10210010', '2dS3A4jc6l'],
-    ['takkyu', '00000', 'VJ53RAPMAF'],
-    ['yakyu', '00000', 'D6nisVgcsu'],
-    ['miss', '111111111111111111', '3cR20NyYjj'],
-  ]) {
-    assert.equal(packShare(slug, marks), token);
-    assert.deepEqual(unpackShare(token, SLUGS), { slug, marks });
-  }
-});
 
 test('どの結果も、どの長さの並びも、符号にして元に戻せる', () => {
   assert.equal(new Set(SLUGS.map(slugCode)).size, SLUGS.length, '部活の番号が重なっている。id を変える');
@@ -75,18 +73,31 @@ test('書きかえた符号や、でたらめな符号は読まない', () => {
   assert.equal(unpackShare(token, SLUGS.filter((slug) => slug !== 'takkyu')), null);
 });
 
+test('従来の共有リンクと長い答案を、後から加わった部活でも読み分ける', () => {
+  for (const [token, slug, marks] of [
+    ['K3xwWKE9wn', 'miss', '012012012012012012'], ['WkgRraGO5k', 'club:数学部', '02021'],
+    ['u12Yiw7MWEn3e', 'u12', '10210'],
+  ]) {
+    assert.equal(packShare(slug, marks), token);
+    assert.deepEqual(unpackShare(token, [slug]), { slug, marks });
+  }
+  for (const slug of ['u1', 'u1234567890', 'kitaku', 'club:物理部']) {
+    for (const tail of ['0', '22', '0210', '00000', '22222']) {
+      const marks = '012'.repeat(6) + tail;
+      const token = packShare(slug, marks);
+      assert.deepEqual(unpackShare(token, [slug]), { slug, marks });
+      assert.equal(unpackShare(token, []), null);
+    }
+  }
+});
+
 test('形の合わない並びは、符号にしない', () => {
-  for (const marks of ['', '1021', '1'.repeat(19), '10213', '1021a', ' 10210']) {
+  for (const marks of ['', '1021', '1'.repeat(24), '10213', '1021a', ' 10210']) {
     assert.ok(!MARKS.test(marks));
     assert.equal(packShare('takkyu', marks), '', marks);
   }
 });
 
-test('並びなしのリンク (部活の id) も読める。id が符号として読まれることはない', () => {
-  assert.deepEqual(readShare('takkyu', SLUGS), { slug: 'takkyu', marks: '' });
-  assert.deepEqual(readShare('miss', SLUGS), { slug: 'miss', marks: '' });
-  assert.deepEqual(readShare('Gy9o2G9YFU', SLUGS), { slug: 'takkyu', marks: '10210011' });
-  assert.equal(readShare('unknown', SLUGS), null);
-  assert.equal(readShare('', SLUGS), null);
+test('部活のidだけでは結果を共有できない', () => {
   for (const slug of SLUGS) assert.equal(unpackShare(slug, SLUGS), null, slug);
 });

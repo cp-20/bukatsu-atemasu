@@ -14,7 +14,7 @@
 
 @font-face {
   font-family: 'Klee One Text';
-  src: url('/fonts/klee.woff2?v=77df7f6f') format('woff2');
+  src: url('/fonts/klee.woff2?v=5e1926a4') format('woff2');
   font-weight: 600;
   font-style: normal;
   font-display: swap;
@@ -22,7 +22,7 @@
 
 @font-face {
   font-family: 'Zen Kurenaido';
-  src: url('/fonts/kurenaido.woff2?v=1cf37953') format('woff2');
+  src: url('/fonts/kurenaido.woff2?v=a529f146') format('woff2');
   font-weight: 400;
   font-style: normal;
   font-display: swap;
@@ -31,18 +31,18 @@
 /* 表紙の文字を先に読む。文字の範囲と URL は pnpm fonts が更新する。 */
 @font-face {
   font-family: 'Klee One';
-  src: url('/fonts/klee-cover.woff2?v=d3d7cb34') format('woff2');
+  src: url('/fonts/klee-cover.woff2?v=43548619') format('woff2');
   font-weight: 600;
   font-display: block;
-  unicode-range: U+3001,U+3058,U+3059,U+3066,U+306e,U+306f,U+307e,U+3081,U+308b,U+4e2d,U+4ed6,U+52d5,U+5b66,U+5f53,U+6642,U+672c,U+67fb,U+6d3b,U+73fe,U+7968,U+898b,U+8abf,U+9053,U+90e8;
+  unicode-range: U+3001,U+3058,U+3059,U+3066,U+306e,U+306f,U+307e,U+3081,U+3082,U+308b,U+4e2d,U+4ed6,U+52d5,U+5b66,U+5f53,U+6642,U+67fb,U+6d3b,U+73fe,U+7968,U+79c1,U+8abf,U+9053,U+90e8;
 }
 
 @font-face {
   font-family: 'Zen Kurenaido';
-  src: url('/fonts/kurenaido-cover.woff2?v=0cd2e420') format('woff2');
+  src: url('/fonts/kurenaido-cover.woff2?v=043bfebb') format('woff2');
   font-weight: 400;
   font-display: block;
-  unicode-range: U+3001,U+3057,U+305b,U+305f,U+3063,U+3066,U+3067,U+306b,U+306f,U+307e,U+3092,U+3093,U+30af,U+30ea,U+30f3,U+4eba,U+4ed6,U+52dd,U+6765,U+7528,U+8cbc,U+9053;
+  unicode-range: U+30,U+31,U+32,U+33,U+34,U+35,U+36,U+37,U+38,U+39,U+3001,U+3002,U+3052,U+305d,U+305f,U+3061,U+3063,U+3067,U+306f,U+30d0,U+30ec,U+4ed6,U+5207,U+554f,U+6765,U+7528,U+9003,U+9053,U+90e8,U+ff1f;
 }
 
 :root {
@@ -183,17 +183,15 @@ a {
 /* 見出しの下の、太い線と細い線の組 (子持ち罫) */
 .head {
   position: relative;
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
   flex: none;
   margin: 0 24px;
   padding: 16px 0 8px;
   border-bottom: 2px solid var(--ink);
-  color: var(--ink-2);
-  font-size: 12px;
   line-height: 16px;
-  font-variant-numeric: tabular-nums;
+  font-family: var(--print);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
 }
 
 .head::after {
@@ -203,14 +201,6 @@ a {
   bottom: -5px; /* lint-ok: 太い線 2px + すきま 2px + 細い線 1px */
   left: 0;
   border-bottom: 1px solid var(--ink);
-}
-
-.head-name {
-  color: var(--ink);
-  font-family: var(--print);
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
 }
 
 .sheet[data-screen='start'] .off-start,
@@ -332,11 +322,6 @@ a {
   transition-duration: 60ms;
 }
 
-.textlink.center {
-  align-self: center;
-  justify-self: center;
-}
-
 .textlink:disabled {
   visibility: hidden;
 }
@@ -372,7 +357,7 @@ a {
   }
 }
 
-/* 飾りの解答欄。質問の数と同じ15ます。赤ペンの印と見本の判子は app.js が付ける */
+/* 表紙の解答欄。通常は15ます、共有時は実際の回答の数で段を決める */
 .sample {
   position: relative;
   flex: none;
@@ -389,6 +374,10 @@ a {
   border-width: 1px 0 0 1px;
   list-style: none;
   counter-reset: cell;
+}
+
+.sample-cells.long {
+  grid-template-columns: repeat(6, 1fr);
 }
 
 .sample-cells li {
@@ -435,25 +424,6 @@ a {
   scale: 1.06;
 }
 
-.sample-stamp {
-  position: absolute;
-  right: -4px;
-  bottom: -36px;
-  width: 112px;
-  height: 60px;
-  color: var(--red);
-  mix-blend-mode: multiply;
-  transform: rotate(-7deg);
-}
-
-.sample-stamp text {
-  fill: currentColor;
-  font-family: var(--print);
-  font-size: 34px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
-}
-
 /* 高い画面では、ますを大きくして空きを埋める。低い画面では、ボタンを押し出さないように段を減らす */
 @media (min-height: 780px) {
   .sample-cells li {
@@ -462,38 +432,59 @@ a {
 }
 
 
-/* 貼った人が追試まで進んでいると4段になる。4段目は、高い画面でだけ見せる */
+/* 共有された答案は小さい画面でも省略しない。 */
 @media (max-height: 779px) {
-  .sample-cells li:nth-child(n + 16) {
-    display: none;
+  .sample.shared li {
+    height: 52px;
   }
 }
 
 @media (max-height: 679px) {
-  .sample-cells li:nth-child(n + 11) {
+  .sample:not(.shared) li:nth-child(n + 11) {
     display: none;
+  }
+
+  .cover .title {
+    margin-top: 28px;
+  }
+
+  .sample.shared {
+    margin-top: 20px;
+  }
+
+  .sample.shared li {
+    height: 44px;
+  }
+
+  .sample.shared svg {
+    width: 24px;
+    height: 24px;
+  }
+
+  .cover .foot {
+    padding-top: 16px;
   }
 }
 
 @media (max-height: 599px) {
-  .sample-cells li:nth-child(n + 6) {
+  .sample:not(.shared) li:nth-child(n + 6) {
     display: none;
   }
 }
 
 @media (max-height: 479px) {
-  .sample {
+  .sample:not(.shared) {
     display: none;
   }
 }
 
-/* 共有されたリンクから来たとき。貼った人の結果を、赤ペンで書きそえる */
+/* 送り手のひとこと */
 .from {
   align-self: flex-start;
   margin: 16px 0 0;
   color: var(--red);
   font-family: var(--hand);
-  font-size: 17px;
+  font-size: 20px;
   line-height: 24px;
   transform: rotate(-1.5deg);
   transform-origin: left center;
@@ -507,8 +498,18 @@ a {
   padding-top: 32px;
 }
 
-.foot .textlink {
+.links {
+  display: flex;
+  justify-content: center;
+  gap: 24px;
   margin: -8px 0 -12px;
+}
+
+.links .textlink {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
 }
 
 .crowd {
@@ -948,7 +949,7 @@ a {
   margin-top: 16px;
 }
 
-.other input {
+.other > input {
   min-width: 0;
   height: 48px;
   padding: 0 12px;
@@ -965,6 +966,22 @@ a {
 .other .btn {
   height: 48px;
   font-size: 15px;
+}
+
+.proposal {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  color: var(--ink-2);
+  font-size: 14px;
+}
+
+.proposal input {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--ink);
 }
 
 .teach .textlink {
@@ -1014,10 +1031,39 @@ a {
   -webkit-text-stroke: 0.5px var(--red);
 }
 
-/* 共有ともう一度は、○ × があった場所 (画面の下) に置く */
+/* 投稿が増えても、結果のすぐ下で共有できるようにする。 */
 .finish {
   flex: none;
   padding-top: 24px;
+}
+
+.exam:has(.finish:not([hidden]) .thread:not([hidden])) .stage {
+  flex: none;
+}
+
+.thread {
+  margin-top: 24px;
+  border-top: 4px double var(--ink);
+}
+
+.finish:has(.thread[hidden]) .share-title {
+  display: none;
+}
+
+.share-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 12px;
+  color: var(--ink-2);
+  font: 500 14px/20px var(--ui);
+}
+
+.share-title::before,
+.share-title::after {
+  content: '';
+  flex: 1;
+  border-top: 1px solid var(--rule-2);
 }
 
 .stats {
@@ -1030,15 +1076,77 @@ a {
 
 .actions {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 12px;
 }
 
-/* ---- このゲームについて ---- */
+.actions .btn {
+  padding: 0 4px;
+}
+
+.actions .textlink {
+  align-self: center;
+}
+
+/* 画面の低い端末は判定までの余白も詰めて、結果を出すときに名前を動かさない。 */
+@media (max-height: 679px) {
+  .cells {
+    margin-top: 12px;
+  }
+
+  .say {
+    margin-top: 16px;
+  }
+
+  .report {
+    margin-top: 12px;
+  }
+
+  .clinch li {
+    min-height: 32px;
+  }
+
+  .memo {
+    margin-top: 12px;
+    font-size: 18px;
+    line-height: 24px;
+  }
+
+  .finish {
+    padding-top: 12px;
+  }
+
+  .thread {
+    margin-top: 16px;
+  }
+
+  .share-title {
+    margin-bottom: 8px;
+  }
+
+  .actions .btn {
+    height: 48px;
+  }
+}
+
+.manual-copy {
+  grid-column: 1 / -1;
+  display: block;
+  width: 100%;
+  height: 44px;
+  margin-top: 8px;
+  padding: 0 12px;
+  border: 1px solid var(--rule-2);
+  border-radius: 8px;
+  background: var(--paper-up);
+  font-size: 16px;
+}
+
+/* ---- 遊び方 ---- */
 
 .about {
   width: min(360px, calc(100vw - 48px));
-  padding: 24px;
+  padding: 24px 20px;
   border: 1px solid var(--rule-2);
   border-radius: 12px;
   background: var(--paper-up);
@@ -1065,51 +1173,100 @@ a {
 
 .about-title {
   margin: 0;
+  text-align: center;
   font-family: var(--print);
-  font-size: 18px;
+  font-size: 20px;
   font-weight: 600;
   line-height: 28px;
 }
 
-.about .label {
-  margin-top: 16px;
+.about-intro {
+  margin: 16px 0 0;
+  text-align: center;
+  font-size: 15px;
+  line-height: 24px;
 }
 
-/* 記録するものには ○、しないものには × を付ける */
 .about-items {
-  margin: 4px 0 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 20px 0 24px;
   padding: 0;
   list-style: none;
 }
 
 .about-items li {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
+  font-family: var(--print);
   font-size: 14px;
+  font-weight: 600;
   line-height: 24px;
 }
 
 .about-items svg {
-  flex: none;
-  width: 12px;
-  height: 12px;
-  overflow: visible;
+  width: 32px;
+  height: 32px;
   fill: none;
-  stroke: var(--ink-2);
-  stroke-width: 5;
-}
-
-.about-use {
-  margin: 4px 0 20px;
-  font-size: 14px;
-  line-height: 24px;
+  stroke: var(--red);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 4;
 }
 
 .about .btn {
   width: 100%;
   height: 48px;
   font-size: 15px;
+}
+
+.about-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.about-close svg {
+  width: 24px;
+  height: 24px;
+  stroke: var(--ink-2);
+  stroke-width: 4;
+  stroke-linecap: round;
+}
+
+.about .privacy {
+  margin: 8px 0 -12px;
+}
+
+.about .privacy summary {
+  text-align: center;
+}
+
+.privacy {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.privacy summary {
+  min-height: 44px;
+  padding-block: 12px;
+  cursor: pointer;
+}
+
+.privacy a {
+  color: inherit;
 }
 
 @media (prefers-reduced-motion: reduce) {

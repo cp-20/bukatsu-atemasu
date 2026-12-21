@@ -9,13 +9,14 @@ export const UNK = -1;
 
 export const LIMITS = {
   minQ: 5, // これより少ない質問では判定しない
-  maxQ: 15, // 1回目の判定までの上限
-  stopAt: 0.9, // 1番手の確率がこれを超えたら判定する
+  maxQ: 20, // 1回目の判定までの上限
+  focusAt: 0.18, // 1番手を有力候補とみて、ほかの部活との違いを確かめ始める
+  stopAt: 0.925, // 1番手の確率がこれを超えたら判定する
   extraQ: 3, // 外れたあとの追試で足す質問の上限
-  retryAt: 0.9, // 追試で、残った中の1番手がこれを超えたら判定する
+  retryAt: 0.98, // 1度外した後は、残った1番手がほぼ確実になるまで追試を続ける
   minGain: 0.004, // これより絞れない質問しか残っていなければ打ち切る (ビット)
-  sure: 0.97, // 1番手の確率がこれを超えたら、確かめの質問も省く
-  decisive: 0.18, // これ以上絞れる質問が残っているうちは、確率が高くても判定しない (ビット)
+  sure: 0.98, // 1番手の確率がこれを超えたら、確かめの質問も省く
+  decisive: 0.16, // これ以上絞れる質問が残っているうちは、確率が高くても判定しない (ビット)
 };
 
 // 押しまちがいなどで、どちらの答えも最低2%は残す。学校ごとの差は下の表で別に見込む。
@@ -42,43 +43,90 @@ export function mulberry32(seed) {
 
 const count = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
 
+// 部ではやっていても、自分の担当からは外れることがある。初期値だけ、答えが割れるほど
+// 「はい」を控えめに見積もる。割り引く比率は v(1-v) で、50%のときに最大の25%。
+// すでに個人差を含む実測値は割り引かない。2%の下限も重ねて足さない。
+function estimate(v) {
+  return Math.max(NOISE, v - v * v * (1 - v));
+}
+
+// ほとんどの質問で、該当しない部に同じ2%を置いている。出題時はこの値との差だけ足す。
+const common = estimate(0.02);
+const commonEntropy = entropy(common);
+
 /**
  * 定義と、集まった回答の集計 (あれば) から、推論に使う表を作る。
- * learned: { clubs: { [clubId]: [正解だった回数, うち的中] }, cells: { [qid]: { [clubId]: [はい, いいえ] } } }
+ * learned は Worker の集計。古い集計にない項目は回答がまだないものとして扱う。
  */
-export function buildModel({ CLUBS, QUESTIONS }, learned = null) {
+export function buildModel({ CLUBS: base, QUESTIONS }, learned = null) {
+  // 教わった部活は、既存の添字を変えず末尾に足す。この回の表だけを作り替える。
+  const extra = (learned?.additions ?? []).filter((c) => count(learned.clubs?.[c.id]?.[0]));
+  const templates = extra.map((c) => base.flatMap((b, i) => c.near.includes(b.id) ? [i] : []));
+  const CLUBS = extra.length ? base.concat(extra) : base;
   const C = CLUBS.length;
   const Q = QUESTIONS.length;
 
+  // 具体的な経験に○なら前提も○、前提に×なら具体的な経験も×。逆は決めつけない。
+  const implied = [new Map(), new Map()];
+  QUESTIONS.forEach(({ implies }, q) => {
+    if (!implies) return;
+    const general = QUESTIONS.findIndex((other) => other.id === implies);
+    if (general < 0) return; // 一部の質問だけで比較する場合
+    implied[YES].set(q, [general]);
+    if (!implied[NO].has(general)) implied[NO].set(general, []);
+    implied[NO].get(general).push(q);
+  });
+
   const seen = CLUBS.map((c) => count(learned?.clubs?.[c.id]?.[0]));
   const seenTotal = seen.reduce((a, b) => a + b, 0);
-  const priorSum = CLUBS.reduce((a, c) => a + c.prior, 0);
-  const prior = CLUBS.map((c, i) => (PRIOR_WEIGHT * (c.prior / priorSum) + seen[i]) / (PRIOR_WEIGHT + seenTotal));
+  const priorSum = base.reduce((a, c) => a + c.prior, 0);
+  const prior = CLUBS.map((c, i) => (PRIOR_WEIGHT * ((c.prior ?? 0) / priorSum) + seen[i]) / (PRIOR_WEIGHT + seenTotal));
 
+  // この部活と予想したうち、実際にはどの部活だったか。数件の取り違えには引きずられないようにする。
+  const index = new Map(CLUBS.map((club, i) => [club.id, i]));
+  const mistakes = CLUBS.map(({ id }) => {
+    const wrong = Object.entries(learned?.mistakes?.[id] ?? {})
+      .filter(([other, n]) => other !== id && index.has(other) && count(n));
+    const total = CELL_WEIGHT + count(learned?.clubs?.[id]?.[1]) + wrong.reduce((sum, [, n]) => sum + n, 0);
+    return wrong.map(([other, n]) => [index.get(other), n / total]);
+  });
+
+  const answerRate = new Float64Array(Q);
   const p = new Float64Array(Q * C); // 「はい」の割合 (実測を混ぜたもの)
-  const uncertainty = new Float64Array(Q * C); // 部活が分かっていても残る、答えの不確かさ
+  const differences = []; // 質問ごとに [部の番号, ○の割合の差, 答えのエントロピーの差] を並べる
   const lyes = new Float64Array(Q * C);
   const lno = new Float64Array(Q * C);
   QUESTIONS.forEach((q, qi) => {
+    const offset = qi * C;
+    const diff = [];
     const cells = learned?.cells?.[q.id];
+    const responses = learned?.responses?.[q.id];
+    const answered = CELL_WEIGHT + count(responses?.[0]);
+    answerRate[qi] = answered / (answered + count(responses?.[1]));
+    let mean;
     for (let c = 0; c < C; c++) {
       const cell = cells?.[CLUBS[c].id];
       const y = count(cell?.[0]);
       const n = count(cell?.[1]);
-      const v = (CELL_WEIGHT * q.p[c] + y) / (CELL_WEIGHT + y + n);
-      // 学校ごとに「はい」の対数オッズが標準偏差1でずれるときの平均を2次まで近似する。
-      // 学校で割れやすい経験は控えめに、ほぼ全員に共通する経験は強い手がかりとして残す。
-      const average = v + (0.5 - v) * v * (1 - v);
-      const e = NOISE + (1 - 2 * NOISE) * average;
-      p[qi * C + c] = e;
-      lyes[qi * C + c] = Math.log(e);
-      lno[qi * C + c] = Math.log(1 - e);
-      uncertainty[qi * C + c] = entropy(e);
+      // 先に初期の部活を計算しておき、新しい部活には似た部活の学習後の平均を1件分だけ借りる。
+      const group = c >= base.length && templates[c - base.length];
+      let initial;
+      if (!group) initial = estimate(q.p[c]);
+      else if (group.length) initial = group.reduce((sum, i) => sum + p[offset + i], 0) / group.length;
+      else initial = mean ??= base.reduce((sum, _, i) => sum + p[offset + i], 0) / base.length;
+      const weight = group ? 1 : CELL_WEIGHT;
+      const observed = y + n ? (weight * initial + y) / (weight + y + n) : initial;
+      const e = Math.max(NOISE, Math.min(1 - NOISE, observed));
+      p[offset + c] = e;
+      lyes[offset + c] = Math.log(e);
+      lno[offset + c] = Math.log(1 - e);
+      if (e !== common) diff.push(c, e - common, entropy(e) - commonEntropy);
     }
+    differences.push(Float64Array.from(diff));
   });
 
   const logPrior = prior.map(Math.log);
-  return { clubs: CLUBS, questions: QUESTIONS, C, Q, prior, logPrior, p, lyes, lno, uncertainty };
+  return { clubs: CLUBS, questions: QUESTIONS, C, Q, prior, logPrior, p, lyes, lno, differences, answerRate, mistakes, implied };
 }
 
 /** answers: [{ q: 質問の番号, a: YES | NO | UNK }]。excluded: 外れと分かった部活の番号。 */
@@ -115,26 +163,53 @@ function entropy(v) {
   return -v * Math.log2(v) - (1 - v) * Math.log2(1 - v);
 }
 
+// 出題のときだけ、今の有力候補とよく取り違えた部活を重く見て、両者の違いを確かめる。
+// 見込みに比例して最大2倍まで。すでに外れた候補は0のまま、判定用の確率も変えない。
+function comparison(model, post) {
+  const lead = argmax(post);
+  const rivals = model.mistakes[lead];
+  if (post[lead] < LIMITS.focusAt || !rivals.length) return post;
+  const weights = post.slice();
+  let total = 1;
+  for (const [i, rate] of rivals) {
+    const extra = Math.min(post[i] * rate, post[lead] - post[i]);
+    weights[i] += extra;
+    total += extra;
+  }
+  for (let i = 0; i < weights.length; i++) weights[i] /= total;
+  return weights;
+}
+
 /** 質問ごとの期待情報利得を求める。出題時は、今は聞かない話題の計算を省く。 */
 function choices(model, post, answers, opening = false, skipTopic = null) {
-  const { C, Q, p, uncertainty, questions } = model;
-  const asked = new Set(answers.map((x) => x.q));
-  const usedGroups = new Set(answers.filter((x) => x.a !== UNK).map((x) => questions[x.q].x).filter(Boolean));
+  const { Q, differences, questions, answerRate } = model;
+  const weights = comparison(model, post);
+  const asked = new Set();
+  const usedGroups = new Set();
+  for (const { q, a } of answers) {
+    asked.add(q);
+    if (a === UNK) continue;
+    if (questions[q].x) usedGroups.add(questions[q].x);
+    for (const skip of model.implied[a].get(q) ?? []) asked.add(skip);
+  }
   const out = [];
   for (let qi = 0; qi < Q; qi++) {
     const question = questions[qi];
     if (asked.has(qi) || (question.x && usedGroups.has(question.x))) continue;
     if ((opening && question.direct) || question.topic === skipTopic) continue;
-    const off = qi * C;
     // 相互情報量は、部活と答えを入れ替えて計算しても同じ。
     // H(答え) - H(答え | 部活) なら、部活ごとの対数を毎回計算せずに済む。
-    let py = 0;
-    let conditional = 0;
-    for (let c = 0; c < C; c++) {
-      py += post[c] * p[off + c];
-      conditional += post[c] * uncertainty[off + c];
+    // weights の合計は1なので、共通分は一度だけでよい。学習で変わった値も差分に含む。
+    let py = common;
+    let conditional = commonEntropy;
+    const diff = differences[qi];
+    for (let i = 0; i < diff.length; i += 3) {
+      const weight = weights[diff[i]];
+      py += weight * diff[i + 1];
+      conditional += weight * diff[i + 2];
     }
-    const gain = entropy(py) - conditional;
+    // △のときは候補を絞れないので、○か×をもらえる割合を掛ける。
+    const gain = Math.max(0, entropy(py) - conditional) * answerRate[qi];
     out.push({ q: qi, gain, score: gain * question.w, py });
   }
   return out;
@@ -156,19 +231,20 @@ function pickQuestion(model, post, answers, rng, recent, sharp = false) {
   const change = no >= 2 || (prev && model.questions[prev.q].topic === topic);
   const pool = choices(model, post, answers, opening, change ? topic : null);
   const lead = argmax(post);
+  const minGain = answers.length < LIMITS.minQ ? 0 : LIMITS.minGain;
   let best = null;
   for (const item of pool) {
     const { q, gain } = item;
-    if (gain < LIMITS.minGain) continue;
+    if (gain < minGain) continue;
     // 最後の確かめと追試は、残る候補の区別を優先する。
     if (sharp) {
       item.score = gain;
     } else {
-      if (topic && model.questions[q].topic === topic) item.score *= last.a === YES ? 1.45 : 0.7;
+      if (topic && model.questions[q].topic === topic) item.score *= last.a === YES ? 1.2 : 0.85;
       // 見当がついたらその部らしいことを聞く。×が3つ続いたら一度その見立てを離れ、
       // 残る候補の多くに共通する経験を探す。×が続くほど「はい」になりやすさを重く見る。
-      if (!opening && post[lead] >= 0.3 && no < 3) item.score *= 0.7 + model.p[q * model.C + lead];
-      else if (no >= 2) item.score *= (0.25 + item.py) ** Math.min(no, 5);
+      if (!opening && post[lead] >= LIMITS.focusAt && no < 3) item.score *= 1.3 + model.p[q * model.C + lead];
+      else if (no >= 2) item.score *= (0.15 + item.py) ** Math.min(no + 1, 4);
       // 「もう一度」の出だしは変える。後半はその部の決め手をもう一度聞けるようにする。
       if (recent.has(q)) item.score *= opening ? 0.35 : 0.8;
     }
@@ -178,14 +254,14 @@ function pickQuestion(model, post, answers, rng, recent, sharp = false) {
   if (sharp) return best;
 
   // 序盤は広く選び、見当がつくにつれて有力な質問に絞る。
-  const cutoff = best.score * (opening ? 0.6 : post[lead] < 0.3 ? 0.72 : 0.85);
+  const cutoff = best.score * (opening ? 0.6 : post[lead] < LIMITS.focusAt ? 0.88 : 0.92);
   let total = 0;
   for (const item of pool) {
-    if (item.score >= cutoff && item.gain >= LIMITS.minGain) total += item.score ** 3;
+    if (item.score >= cutoff && item.gain >= minGain) total += item.score ** 3;
   }
   let t = rng() * total;
   for (const item of pool) {
-    if (item.score < cutoff || item.gain < LIMITS.minGain) continue;
+    if (item.score < cutoff || item.gain < minGain) continue;
     t -= item.score ** 3;
     if (t <= 0) return item;
   }
@@ -355,13 +431,6 @@ export class Game {
     if (this.state === 'done') return this.guesses.length;
     if (this.state === 'giveup') return 0;
     return null;
-  }
-
-  /** 当たった部活についての決め手。 */
-  clinchers(k = 3) {
-    if (this.state !== 'done') return [];
-    const club = this.guesses[this.guesses.length - 1];
-    return clinchers(this.model, this.answers, club, this.guesses.slice(0, -1), k);
   }
 
   /** 降参のあとで正解 (club) を教えてもらったとき、その部活にしては意外と見ていた回答。 */

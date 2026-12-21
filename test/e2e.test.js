@@ -8,13 +8,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as data from '../public/data.js';
-import { buildModel, posterior, Game, mulberry32, YES, NO } from '../public/engine.js';
+import { buildModel, posterior, Game, mulberry32, LIMITS, YES, NO, UNK } from '../public/engine.js';
 import { makeFinder } from '../public/names.js';
 import { packShare } from '../public/share.js';
 import { launch, PHONE } from '../scripts/lib/browser.mjs';
 import { idle, screen, answerAs, currentQuestion, pickTruth } from '../scripts/lib/drive.mjs';
 import { startApp, plays } from '../scripts/lib/app.mjs';
 import { usedChars } from '../scripts/lib/charset.mjs';
+import { candidateFor } from '../src/learned.js';
 
 let browser;
 let app;
@@ -58,7 +59,15 @@ const posted = async (page, count) => {
   return plays(app.env);
 };
 const shareOf = async (page) => new URL(await page.locator('#share').getAttribute('href'));
-const today = () => new Intl.DateTimeFormat('ja-JP-u-ca-japanese', { era: 'long', year: 'numeric', month: 'long', day: 'numeric', timeZone: 'Asia/Tokyo' }).format(new Date());
+const xResultLink = async (page) => (await shareOf(page)).searchParams.get('text').split('\n').at(-1);
+async function checkXPost(page, body, slug, answers) {
+  const share = await shareOf(page);
+  assert.equal(share.origin + share.pathname, 'https://x.com/intent/post');
+  const marks = answers.map(([, a]) => (a === 1 ? '1' : a === 0 ? '0' : '2')).join('');
+  const link = `${app.origin}/r/${packShare(slug, marks)}?via=x`;
+  assert.deepEqual([...share.searchParams], [['text', `${body}\n\n#中学の部活当てます\n${link}`]]);
+}
+
 /** 用紙の上に、いま見えている文字 (絵の中の文字は除く)。 */
 const visibleText = (page) =>
   page.evaluate(() => {
@@ -73,6 +82,213 @@ const visibleText = (page) =>
     return out;
   });
 const noSideScroll = (page) => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+
+// 本番のURLでも全リクエストを手元に閉じる。GA本体は読み込みを検出するだけの代役。
+async function measured(t, path, { privacy = false, addon = false } = {}) {
+  const context = await browser.newContext(PHONE);
+  t.after(() => context.close());
+  const page = await context.newPage();
+  const external = [];
+  const origin = 'https://bukatsu.cp20.dev';
+  await context.route('**/*', async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.origin !== origin) {
+      external.push(url.href);
+      return route.abort();
+    }
+    if (url.pathname === '/~partytown/partytown.js') {
+      return route.fulfill({ contentType: 'text/javascript', body: 'window.forwardGA = (...args) => (window.forwarded ??= []).push(args)' });
+    }
+    const response = await context.request.fetch(app.origin + url.pathname + url.search, {
+      method: req.method(), data: req.postDataBuffer() ?? undefined, headers: { 'content-type': 'application/json' },
+    });
+    return route.fulfill({ response });
+  });
+  await page.addInitScript(({ privacy, addon }) => {
+    localStorage.setItem('ga-debug', 'on');
+    if (addon) window._gaUserPrefs = { ioo: () => true };
+    if (privacy) Object.defineProperty(navigator, 'globalPrivacyControl', { value: true });
+    // 最初の空き時間だけ手動で進める。操作直後に延期された分はブラウザに任せる。
+    const requestIdle = window.requestIdleCallback;
+    window.requestIdleCallback = (callback) => {
+      window.runTag = () => {
+        window.requestIdleCallback = requestIdle;
+        callback();
+      };
+    };
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { window.copied = text; } } });
+  }, { privacy, addon });
+  await page.goto(origin + path, { referer: 'https://example.org/r/private-path?email=private' });
+  const logs = () => page.evaluate(() => (window.dataLayer ?? []).map((args) => [...args]));
+  const events = async () => (await logs()).filter(([kind]) => kind === 'event').map(([, name, params]) => [name, params]);
+  return { page, external, logs, events };
+}
+
+e2e('GAは表示後の空き時間にだけ読み、共有からのプレイと再挑戦を重複なく記録する', async (t) => {
+  const token = packShare('takkyu', '10210011');
+  const { page, external, logs, events } = await measured(t, `/r/${token}?via=line&still&seed=4&email=private#secret`);
+  await idle(page);
+  await page.waitForFunction(() => window.runTag, undefined, { timeout: 6000 });
+  await page.locator('#start').click();
+  await idle(page);
+  assert.equal(await screen(page), 'play');
+  assert.deepEqual(external, []);
+  const [first, ...pending] = await logs();
+  assert.equal(first?.[0], 'set');
+  assert.equal(first[1].send_page_view, false);
+  assert.equal(first[1].allow_google_signals, false);
+  assert.equal(first[1].allow_ad_personalization_signals, false);
+  assert.equal(first[1].page_location, 'https://bukatsu.cp20.dev/');
+  assert.equal(first[1].page_title, '中学の部活、当てます');
+  assert.equal(first[1].page_referrer, 'https://example.org/');
+  assert.equal(pending.filter(([cmd]) => cmd === 'config').length, 1);
+  assert.deepEqual((await events()).map(([name]) => name), ['page_view', 'game_start', 'shared_play']);
+  assert.deepEqual(external, []);
+  await page.evaluate(() => window.runTag());
+  await page.waitForFunction(() => window.forwarded?.length, undefined, { timeout: 3000 });
+  assert.deepEqual(external, []);
+  assert.equal(await page.locator('script[src*="partytown.js"]').getAttribute('fetchpriority'), 'low');
+  assert.equal(await page.locator('script[type="text/partytown"][data-ptworkeronly]').count(), 1);
+  const answers = await answerAs(page, 'takkyu');
+  await page.locator('.ans[data-a="1"]').click();
+  await idle(page);
+  await page.locator('#copy').click();
+  await page.locator('#again').click();
+  await idle(page);
+  const list = await events();
+  assert.deepEqual(list.map(([name]) => name), ['page_view', 'game_start', 'shared_play', 'guess_shown', 'game_complete', 'share', 'game_start']);
+  for (const [, params] of list) {
+    assert.equal(params.entry_point, 'shared');
+    assert.equal(params.share_via, 'line');
+  }
+  assert.equal(list[4][1].game_outcome, 'hit');
+  assert.equal(list[4][1].question_count, answers.length);
+  assert.ok(Number.isInteger(list[4][1].play_seconds));
+  assert.equal(list[5][1].method, 'copy');
+  assert.equal(list[5][1].content_type, 'result');
+  assert.equal(list.at(-1)[1].play_type, 'replay');
+  assert.doesNotMatch(JSON.stringify(await logs()), new RegExp(`${token}|private|seed|secret|卓球|takkyu|10210011|/r/|answers|pid`));
+  assert.deepEqual(await page.evaluate(() => window.forwarded), await logs());
+});
+
+e2e('別スレッドで計測を初期化する。タグを読み込む前にページ情報を設定し、停止時は計測を無効にする', async (t) => {
+  const context = await browser.newContext(PHONE);
+  t.after(() => context.close());
+  const page = await context.newPage();
+  await context.route('**/app.js*', async (route) => {
+    const res = await route.fetch();
+    await route.fulfill({ response: res, body: (await res.text()).replaceAll('bukatsu.cp20.dev', '127.0.0.1') });
+  });
+  const external = [];
+  await context.route('https://**/*', async (route) => {
+    external.push(route.request().url());
+    // ここは計測先の代役。タグを動かすスレッド内で実際に受け取れた値を返す。
+    const body = `const initial = Array.from(window.dataLayer, a => [...a]);
+      const report = () => fetch('https://www.google-analytics.com/g/collect', {
+        method: 'POST', body: JSON.stringify({ initial, date: initial[2][1] instanceof Date, disabled: window['ga-disable-G-4BSH8779M1'] })
+      });
+      report();
+      const timer = setInterval(() => { if (window['ga-disable-G-4BSH8779M1']) { clearInterval(timer); report(); } }, 100);`;
+    return route.fulfill({
+      headers: { 'Access-Control-Allow-Origin': app.origin, 'Access-Control-Allow-Credentials': 'true' },
+      contentType: 'text/javascript', body: route.request().method() === 'GET' ? body : '',
+    });
+  });
+  await page.addInitScript(() => localStorage.setItem('ga-debug', 'on'));
+  const report = () => context.waitForEvent('requestfinished', (r) => r.url().includes('/g/collect')).then((r) => JSON.parse(r.postData()));
+  const first = report();
+  const token = packShare('takkyu', '10210011');
+  await page.goto(app.origin + '/r/' + token + '?via=line&email=private&still');
+  const { initial, date } = await first;
+  assert.deepEqual(external, ['https://www.googletagmanager.com/gtag/js?id=G-4BSH8779M1', 'https://www.google-analytics.com/g/collect']);
+  assert.equal(date, true);
+  assert.deepEqual(initial.slice(0, 4).map((a) => a[0]), ['set', 'consent', 'js', 'config']);
+  assert.equal(initial[0][1].send_page_view, false);
+  assert.equal(initial[0][1].page_location, app.origin + '/');
+  assert.doesNotMatch(JSON.stringify(initial), /private|\/r\/|卓球部/);
+  assert.equal(await page.locator('script[src*="googletagmanager"]:not([type^="text/partytown"])').count(), 0);
+  const stopped = report();
+  await page.evaluate(() => { window._gaUserPrefs = { ioo: () => true }; });
+  await page.locator('#start').click();
+  assert.equal((await stopped).disabled, true);
+  assert.equal(await screen(page), 'play');
+});
+
+e2e('GAの外れは追試後に1回だけ数え、正解の自由入力も不明な共有元も送らない', async (t) => {
+  const { page, events, logs } = await measured(t, '/?still&seed=2&via=秘密');
+  await page.locator('#start').click();
+  for (let i = 0; i < 2; i++) {
+    await answerAs(page, 'tennis');
+    await page.locator('.ans[data-a="0"]').click();
+  }
+  await idle(page);
+  await page.locator('#other-input').fill('ここだけの部活');
+  await page.locator('#other-input').press('Enter');
+  await idle(page);
+  const list = await events();
+  assert.deepEqual(list.map(([name]) => name), ['page_view', 'game_start', 'guess_shown', 'retry_start', 'guess_shown', 'game_complete']);
+  assert.equal(list.at(-1)[1].game_outcome, 'miss');
+  assert.equal(list[4][1].guess_stage, 'retry');
+  assert.doesNotMatch(JSON.stringify(await logs()), /秘密|ここだけ|テニス|tennis|private|truth|answers/);
+});
+
+e2e('あるあるの本文・部活・投稿番号はGAに渡さず、共有からの挑戦を判別する', async (t) => {
+  resetDb();
+  const { page, events, logs } = await measured(t, '/?still&seed=4');
+  await page.locator('#start').click();
+  await answerAs(page, 'takkyu');
+  await page.locator('.ans[data-a="1"]').click();
+  await page.locator('#thread textarea').fill('体育館に転がるピンポン球を追いかける。');
+  await page.locator('#thread button[type="submit"]').click();
+  await page.locator('#thread .like').click();
+  await page.locator('#thread .like[aria-pressed="true"]').waitFor();
+  await page.locator('#thread .send').click();
+  const url = await page.evaluate(() => window.copied);
+  assert.match(url, /^https:\/\/bukatsu\.cp20\.dev\/aruaru\/\d+\?via=copy$/);
+  assert.deepEqual((await events()).slice(-3).map(([name]) => name), ['aruaru_post', 'aruaru_like', 'share']);
+  assert.equal((await events()).at(-1)[1].content_type, 'aruaru');
+  assert.doesNotMatch(JSON.stringify(await logs()), /卓球部|takkyu|ピンポン|post_id|device/);
+  await page.goto(url);
+  await page.locator('#thread .like').waitFor();
+  assert.doesNotMatch(JSON.stringify(await logs()), /卓球部|takkyu|ピンポン|aruaru\/\d/);
+  await page.locator('a[href*="#play"]').click();
+  await page.waitForSelector('#sheet[data-screen="play"]', { timeout: 4000 });
+  const list = await events();
+  assert.equal(list[1][1].entry_point, 'aruaru');
+  assert.equal(list[1][1].share_via, 'copy');
+  assert.equal(list[2][0], 'shared_play');
+  await page.goto(url.split('?')[0]);
+  await page.locator('a[href*="#play"]').click();
+  await page.waitForSelector('#sheet[data-screen="play"]', { timeout: 4000 });
+  const direct = await events();
+  assert.equal(direct[1][1].share_via, 'untagged');
+  assert.equal(direct[2][0], 'shared_play');
+});
+
+e2e('計測を止めた端末や不正な結果URLでは、GAの準備も通信もしない', async (t) => {
+  for (const [path, options] of [['/?still', { addon: true }], ['/?still', { privacy: true }], ['/r/unknown?still', {}]]) {
+    const { page, logs, external } = await measured(t, path, options);
+    if (!path.startsWith('/aruaru/')) {
+      await page.locator('#start').click();
+      await idle(page);
+    }
+    assert.deepEqual(await logs(), []);
+    assert.deepEqual(external, []);
+    assert.equal(await page.evaluate(() => typeof window.runTag), 'undefined');
+  }
+});
+
+e2e('アドオンが遅れて停止を通知した場合も、待機中のGAを読み込まない', async (t) => {
+  const { page, external } = await measured(t, '/?still');
+  await page.waitForFunction(() => !!window.runTag);
+  await page.evaluate(() => {
+    document.documentElement.setAttribute('data-google-analytics-opt-out', '');
+    window.runTag();
+  });
+  assert.equal(await page.locator('script[src*="partytown"]').count(), 0);
+  assert.deepEqual(external, []);
+});
 
 // document.fonts.check は、端末の書体で補った字があっても成功する。実際に描いた書体を調べる。
 async function checkFonts(page, selectors) {
@@ -89,20 +305,6 @@ async function checkFonts(page, selectors) {
   }
   await cdp.detach();
 }
-
-e2e('保存された表紙の日付が端末の今日と違うときは、端末の和暦に直す', async () => {
-  const context = await browser.newContext({ ...PHONE, timezoneId: 'America/Los_Angeles' });
-  try {
-    const page = await context.newPage();
-    await page.clock.setFixedTime(new Date('2019-05-01T00:00:00Z'));
-    await page.goto(app.origin);
-    await idle(page);
-    assert.equal(await page.locator('#date').innerText(), '平成31年4月30日');
-    assert.equal(await page.locator('#date').getAttribute('datetime'), '2019-04-30', '機械が読む日付も、見えている日付と同じ日にする');
-  } finally {
-    await context.close();
-  }
-});
 
 e2e('本体と本文の書体が届く前でも表紙は本来の書体で出て、最初のタップを1回だけ受け付ける', async () => {
   const context = await browser.newContext(PHONE);
@@ -150,10 +352,10 @@ e2e('共有された表紙の赤ペンは、本文の書体を受け取らなく
       return route.abort();
     });
     for (const id of [...data.CLUBS.map((club) => club.id), 'miss']) {
-      await page.goto(app.origin + '/r/' + id, { waitUntil: 'domcontentloaded' });
+      await page.goto(app.origin + '/r/' + packShare(id, '01021'), { waitUntil: 'domcontentloaded' });
       await idle(page);
       const text = (await page.locator('#from').textContent()).replace(/\s/g, '');
-      assert.ok(text.includes(data.CLUBS.find((c) => c.id === id)?.name ?? '勝てませんでした'), id);
+      assert.ok(text.includes(data.CLUBS.find((c) => c.id === id)?.name ?? '逃げ切った'), id);
       await checkFonts(page, [['#from .ph', /Zen Kurenaido/], ['#from .ph:last-child', /Zen Kurenaido/]]);
     }
     assert.ok(!requested.includes('/fonts/kurenaido.woff2'));
@@ -183,10 +385,11 @@ e2e('判定後のひとことに使う書体は、遊び始めてから1回だ�
 e2e('1回目で当たるまでを通しで遊べて、記録が残る', async () => {
   resetDb();
   const { page, problems, close } = await open();
-  assert.equal(await page.locator('.head-date').innerText(), today());
+  assert.equal(await page.locator('.head time, #date').count(), 0);
   await page.locator('#start').click();
   const pressed = await answerAs(page, 'takkyu');
   assert.equal(await screen(page), 'verdict');
+  assert.equal(await page.title(), '判定 | 中学の部活、当てます');
   assert.equal(await page.locator('#say-pre').innerText(), 'あなたは中学のとき、');
   assert.equal(await page.locator('#guess-text').innerText(), '卓球部');
   assert.equal(await page.locator('#cells li').count(), pressed.length, '解答欄は、判定のあいだも残る');
@@ -196,20 +399,17 @@ e2e('1回目で当たるまでを通しで遊べて、記録が残る', async ()
   await idle(page);
   assert.equal(await page.locator('#stamp title').textContent(), '的中');
   assert.ok(await page.locator('#stamp').isVisible());
-  const clinch = await page.locator('#clinch li').count();
-  assert.ok(clinch >= 1 && clinch <= 3);
-  assert.equal((await page.locator('#memo').innerText()).replace(/\s/g, ''), data.CLUBS.find((c) => c.id === 'takkyu').memo);
+  assert.ok(await page.locator('#clinch-box').isHidden());
+  assert.doesNotMatch((await visibleText(page)).join(''), /決め手/);
+  assert.ok(await page.locator('#memo').isHidden());
+  await page.locator('#thread h2').waitFor();
+  assert.equal(await page.locator('#thread h2').textContent(), '卓球部あるある');
   assert.ok(await page.locator('#stats').isHidden(), '集計が無いうちは、数字を出さない');
   assert.ok(await page.locator('#controls').isHidden());
   assert.ok(await page.locator('#finish').isVisible());
 
-  const share = await shareOf(page);
-  assert.equal(share.origin + share.pathname, 'https://x.com/intent/post');
-  assert.match(share.searchParams.get('text'), new RegExp(`^中学の部活、${pressed.length}問で当てられた。\\n\\n卓球部\\n決め手は「.+」に[○×]\\n$`));
-  // リンクは、結果と答えの並びをまとめた符号 (1 がはい、0 がいいえ、2 がわからない)
-  const marks = pressed.map(([, a]) => (a === 1 ? '1' : a === 0 ? '0' : '2')).join('');
-  assert.equal(share.searchParams.get('url'), `${app.origin}/r/${packShare('takkyu', marks)}`);
-  assert.equal(share.searchParams.get('hashtags'), '中学の部活当てます');
+  assert.equal(await page.title(), `卓球部、${pressed.length}問で的中 | 中学の部活、当てます`);
+  await checkXPost(page, `卓球部だったの、${pressed.length}問でバレた。`, 'takkyu', pressed);
 
   const [row, ...rest] = await posted(page, 1);
   assert.equal(rest.length, 0);
@@ -256,12 +456,12 @@ e2e('「もう一度」は前の質問を避け、ページを開き直すと前
 
 e2e('どの画面にも、使い方の説明を出さない', async () => {
   const { page, close } = await open();
-  const date = today();
-  assert.deepEqual(await visibleText(page), ['部活動調査票', date, '中学の部活、', '当てます', 'はじめる', 'このゲームについて'], '表紙');
+  resetDb();
+  assert.deepEqual(await visibleText(page), ['部活動調査票', '中学の部活、', '当てます', 'はじめる', '遊び方'], '表紙');
 
   await page.locator('#start').click();
   await idle(page);
-  const head = ['中学の部活、当てます', date];
+  const head = ['中学の部活、当てます'];
   const q1 = await currentQuestion(page);
   const names = ['はい', 'いいえ', 'わからない'];
   assert.deepEqual(await visibleText(page), [...head, '第1問', ...q1.q.split('|'), ...names], '1問目は、番号と質問文と、答えの名前だけ');
@@ -279,10 +479,10 @@ e2e('どの画面にも、使い方の説明を出さない', async () => {
 
   await page.locator('.ans[data-a="1"]').click();
   await idle(page);
+  await page.locator('#thread textarea').waitFor();
   const texts = await visibleText(page);
-  const club = data.CLUBS.find((c) => c.id === 'takkyu');
-  const reasons = await page.locator('#clinch li').allInnerTexts();
-  assert.deepEqual(texts, [...head, 'あなたは中学のとき、', '卓球部', 'でしたね', '決め手', ...reasons.map((t) => t.trim()), ...club.memo.split(/(?<=[、。])/), 'Xで共有', 'もう一度'], '結果');
+  const send = await page.evaluate(() => navigator.share ? '友達に送る' : 'LINEで送る');
+  assert.deepEqual(texts, [...head, 'あなたは中学のとき、', '卓球部', 'でしたね', '結果を共有', 'Xで共有', send, 'リンクをコピー', 'もう一度', '卓球部あるある', '部活名と本文が公開されます', '匿名で投稿'], '結果');
   assert.ok(!texts.join('').includes(`${pressed.length}問`), '解答欄を見ればわかる数を、文で言い直さない');
   await close();
 });
@@ -348,10 +548,12 @@ e2e('ひとつ戻ると、同じ質問をやり直せる', async () => {
   await page.locator('.ans[data-a="1"]').click();
   await idle(page);
   assert.equal(await page.locator('#qno').innerText(), '第2問');
+  assert.equal(await page.title(), '第2問 | 中学の部活、当てます');
   assert.equal(await page.locator('#cells li').count(), 2);
   await page.locator('#back').click();
   await idle(page);
   assert.equal((await currentQuestion(page)).id, first.id);
+  assert.equal(await page.title(), '第1問 | 中学の部活、当てます');
   assert.equal(await page.locator('#cells li').count(), 1);
   await close();
 });
@@ -360,10 +562,11 @@ e2e('外れたら追試をして、当たればそう記録する', async () => 
   resetDb();
   const { page, problems, close } = await open();
   await page.locator('#start').click();
-  await answerAs(page, 'takkyu');
+  const firstRound = await answerAs(page, 'takkyu');
   await page.locator('.ans[data-a="0"]').click(); // 卓球部と言われたが、ちがうと答える
-  await answerAs(page, 'badminton');
+  const retry = await answerAs(page, 'badminton');
   assert.equal(await screen(page), 'verdict');
+  assert.equal(await page.title(), '追試の判定 | 中学の部活、当てます');
   assert.equal(await page.locator('#say-pre').innerText(), 'では、');
   assert.equal(await page.locator('#say-post').innerText(), 'でしょうか');
   assert.deepEqual(await page.locator('#wrong li').allInnerTexts(), ['卓球部']);
@@ -373,14 +576,48 @@ e2e('外れたら追試をして、当たればそう記録する', async () => 
   await page.locator('.ans[data-a="1"]').click();
   await idle(page);
   assert.equal(await page.locator('#stamp title').textContent(), '的中');
-  assert.match((await shareOf(page)).searchParams.get('text'), /^中学の部活、追試で当てられた。/);
+  assert.equal(await page.title(), `${second}、追試で的中 | 中学の部活、当てます`);
   const [row] = await posted(page, 1);
   assert.equal(row.hit, 2);
   assert.equal(row.g1, 'takkyu');
   assert.equal(data.CLUBS.find((c) => c.id === row.g2).name, second);
+  await checkXPost(page, `最初は卓球部って言われたのに、\n追試で${second}ってバレた。`, row.g2, [...firstRound, ...retry]);
   assert.equal(row.truth, row.g2);
   assert.deepEqual(problems, []);
   await close();
+});
+
+e2e('小さな画面でも全問△で上限まで進み、追試を含む全回答を保存して共有できる', async (t) => {
+  resetDb();
+  const { page, problems, close } = await open('/?still&seed=19', { ...PHONE, viewport: { width: 320, height: 568 } });
+  t.after(close);
+  await page.locator('#start').click();
+  const answers = [];
+  const wrong = [];
+  for (const count of [LIMITS.maxQ, LIMITS.extraQ]) {
+    for (let i = 0; i < count; i++) {
+      await idle(page);
+      assert.equal(await screen(page), 'play');
+      assert.equal(await page.locator('#qno').innerText(), `${wrong.length ? '追試' : ''}第${answers.length + 1}問`);
+      answers.push([(await currentQuestion(page)).id, UNK]);
+      await page.locator('.ans[data-a="-1"]').click();
+    }
+    await idle(page);
+    assert.equal(await screen(page), 'verdict');
+    assert.equal(await page.locator('#cells li').count(), answers.length);
+    assert.ok(await noSideScroll(page));
+    wrong.push(await page.locator('#guess-text').innerText());
+    await page.locator('.ans[data-a="0"]').click();
+  }
+  await idle(page);
+  const [row] = await posted(page, 1);
+  assert.equal(new Set(answers.map(([id]) => id)).size, answers.length);
+  assert.deepEqual(JSON.parse(row.answers), answers);
+  await pickTruth(page, 'quiz');
+  await idle(page);
+  await checkXPost(page, `${wrong[0]}でも${wrong[1]}でもありません。\nクイズ研究部でした。`, 'miss', answers);
+  assert.ok(await noSideScroll(page));
+  assert.deepEqual(problems, []);
 });
 
 e2e('2回外れたら正解を聞き、教えてもらった正解を同じ記録に足す', async () => {
@@ -394,6 +631,7 @@ e2e('2回外れたら正解を聞き、教えてもらった正解を同じ記�
   await idle(page);
 
   assert.equal(await page.locator('#stamp title').textContent(), '不覚');
+  assert.equal(await page.title(), '正解の部活は？ | 中学の部活、当てます');
   assert.equal(await page.locator('#say-pre').innerText(), '正解は');
   assert.ok(await page.locator('#guessline').evaluate((n) => n.classList.contains('blank')), '正解を書きこむ空欄が出ている');
   assert.equal(await page.locator('#wrong li').count(), 2);
@@ -426,10 +664,8 @@ e2e('2回外れたら正解を聞き、教えてもらった正解を同じ記�
   assert.ok(!(await page.locator('#guessline').evaluate((n) => n.classList.contains('blank'))));
   assert.equal((await page.locator('#memo').innerText()).replace(/\s/g, ''), '知らない部活でした。覚えておきます');
   assert.ok(await page.locator('#clinch-box').isHidden());
-  const share = await shareOf(page);
-  assert.match(share.searchParams.get('text'), /^中学の部活、当てられなかった。\n\n予想は.+と.+\n正解は馬術部\n$/);
-  const missMarks = [...first, ...second].map(([, a]) => (a === 1 ? '1' : a === 0 ? '0' : '2')).join('');
-  assert.equal(share.searchParams.get('url'), `${app.origin}/r/${packShare('miss', missMarks)}`);
+  assert.equal(await page.title(), '追試もはずれ | 中学の部活、当てます');
+  await checkXPost(page, `${wrong[0]}でも${wrong[1]}でもありません。\n馬術部でした。`, 'miss', [...first, ...second]);
 
   for (let i = 0; i < 50 && plays(app.env)[0].truth === null; i++) await page.waitForTimeout(20);
   rows = plays(app.env);
@@ -444,6 +680,32 @@ e2e('2回外れたら正解を聞き、教えてもらった正解を同じ記�
   assert.equal(await page.locator('#cells li').count(), 1);
   assert.deepEqual(problems, []);
   await close();
+});
+
+e2e('正解の保存を待たずに結果を出し、保存できないときは覚えたと伝えない', async (t) => {
+  resetDb();
+  const { page, close } = await open('/?still&seed=2');
+  t.after(close);
+  const gate = Promise.withResolvers();
+  await page.route('**/api/plays', async (route) => {
+    if (!route.request().postDataJSON().truth) return route.continue();
+    await gate.promise;
+    return route.fulfill({ status: 503, body: '' });
+  });
+  await page.locator('#start').click();
+  for (let i = 0; i < 2; i++) {
+    await answerAs(page, 'tennis');
+    await page.locator('.ans[data-a="0"]').click();
+  }
+  await idle(page);
+  await page.locator('.chip').first().click();
+  await page.locator('#again').waitFor({ timeout: 2000 });
+  const memo = page.locator('#memo');
+  assert.doesNotMatch(await memo.innerText(), /覚え/);
+  gate.resolve();
+  await page.getByText('記録できませんでした', { exact: true }).waitFor({ timeout: 2000 });
+  assert.doesNotMatch(await memo.innerText(), /覚え/);
+  assert.equal((await posted(page, 1))[0].truth, null);
 });
 
 e2e('打ちこまれた名前が収録している部活の別の呼び名なら、その部活として受けとる', async () => {
@@ -469,7 +731,7 @@ e2e('打ちこまれた名前が収録している部活の別の呼び名なら
   await idle(page);
   assert.equal(await page.locator('#guess-text').innerText(), '吹奏楽部', '収録している名前に直して見せる');
   assert.equal(await page.locator('#clinch-label').innerText(), '読み違い');
-  assert.match((await shareOf(page)).searchParams.get('text'), /\n正解は吹奏楽部\n$/);
+  assert.match((await shareOf(page)).searchParams.get('text'), /\n吹奏楽部でした。\n\n#/);
   let row = await sent();
   assert.equal(row.truth, 'suisogaku');
   assert.equal(row.truth_other, null);
@@ -491,6 +753,17 @@ e2e('打ちこまれた名前が収録している部活の別の呼び名なら
   assert.deepEqual(problems, []);
   await close();
 
+  // 一部が既存の名前と同じでも、別の活動として照合できるときは省略しない
+  ({ page, problems, close } = await miss());
+  await page.locator('#other-input').fill('ローラーホッケー部');
+  assert.ok(await page.locator('#propose').isHidden());
+  await page.locator('#other-input').press('Enter');
+  await idle(page);
+  assert.equal(await page.locator('#guess-text').innerText(), 'ローラーホッケー部');
+  assert.equal((await sent()).truth_other, 'ローラーホッケー部');
+  assert.deepEqual(problems, []);
+  await close();
+
   // 収録していない名前でも、近い部活があれば、回答にいちばん合う部活として受けとる。名前は打たれたまま見せる
   ({ page, problems, close } = await miss());
   const likely = makeFinder(data.CLUBS, data.NEAR)('物理部').ids.map((c) => data.CLUBS[c]);
@@ -500,13 +773,12 @@ e2e('打ちこまれた名前が収録している部活の別の呼び名なら
   await idle(page);
   assert.equal(await page.locator('#guess-text').innerText(), '物理部 (電気部)');
   const memo = (await page.locator('#memo').innerText()).replace(/\s/g, '');
-  const near = likely.find((c) => memo === `${c.name}の仲間として、覚えておきます`);
-  assert.ok(near, `ひとことは「${memo}」`);
+  assert.equal(memo, '覚えておきます。次は当てます');
   assert.equal(await page.locator('#clinch-label').innerText(), '読み違い');
-  assert.match((await shareOf(page)).searchParams.get('text'), /\n正解は物理部 \(電気部\)\n$/);
+  assert.match((await shareOf(page)).searchParams.get('text'), /\n物理部 \(電気部\)でした。\n\n#/);
   assert.ok(await noSideScroll(page));
   row = await sent();
-  assert.equal(row.truth, near.id);
+  assert.ok(likely.some((c) => c.id === row.truth));
   assert.equal(row.truth_other, '物理部 (電気部)');
   assert.deepEqual(problems, []);
   await close();
@@ -543,49 +815,131 @@ e2e('外れたあとで収録している部活を教えると、読み違えた
   for (let i = 0; i < 50 && plays(app.env)[0].truth === null; i++) await page.waitForTimeout(20);
   assert.equal(plays(app.env)[0].truth, 'suisogaku');
 
-  // もう一度遊んで当たれば、見出しは決め手に戻る
+  // 次に当たったときは、前の読み違いが残らない
   await page.locator('#again').click();
   await answerAs(page, 'takkyu');
   await page.locator('.ans[data-a="1"]').click();
   await idle(page);
-  assert.equal(await page.locator('#clinch-label').innerText(), '決め手');
+  assert.ok(await page.locator('#clinch-box').isHidden());
+  await page.locator('#thread h2').waitFor();
   assert.deepEqual(problems, []);
   await close();
 });
 
-e2e('共有されたリンクを開くと、貼った人の結果と、その部活の画像が付く', async () => {
-  const { page, problems, close } = await open('/r/takkyu?still');
-  assert.ok(await page.locator('#from').isVisible());
-  assert.equal((await page.locator('#from').innerText()).replace(/\s/g, ''), 'リンクを貼った人は、卓球部でした');
-  const image = await page.locator('meta[property="og:image"]').getAttribute('content');
-  assert.equal(image, `${app.origin}/og/takkyu.png`);
-  for (const id of [...data.CLUBS.map((c) => c.id), 'miss', 'default']) {
-    const res = await page.request.get(`${app.origin}/og/${id}.png`);
-    assert.equal(res.status(), 200, `og/${id}.png が無い → pnpm og`);
-    assert.equal(res.headers()['content-type'], 'image/png');
-  }
-  assert.deepEqual(problems, []);
-  await close();
-
+e2e('通常の表紙では飾りの回答を描き、トップには専用の画像がある', async () => {
   const plain = await open('/?still');
+  const res = await plain.page.request.get(app.origin + '/og/default.png');
+  assert.equal(res.status(), 200);
+  assert.equal(res.headers()['content-type'], 'image/png');
   assert.ok(await plain.page.locator('#from').isHidden());
-  assert.equal(await plain.page.locator('#sample .pen.on').count(), 15, '見本の解答欄は、15ますとも埋まっている');
+  assert.equal(await plain.page.locator('#sample .pen.on').count(), 15, '通常の表紙にだけ飾りの回答を描く');
+  assert.equal(await plain.page.locator('#sample-stamp').count(), 0);
   await plain.close();
+});
+
+e2e('結果を端末から送れる。キャンセルは何もせず、コピー不可なら選択できるURLを出す', async (t) => {
+  const { page, problems, close } = await open();
+  t.after(close);
+  await page.evaluate(() => {
+    navigator.share = async (data) => {
+      window.shared = data;
+      throw new DOMException('取り消し', 'AbortError');
+    };
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { window.copied = text; } } });
+  });
+  await page.locator('#start').click();
+  await answerAs(page, 'takkyu');
+  await page.locator('.ans[data-a="1"]').click();
+  await idle(page);
+  const result = new URL(await xResultLink(page));
+  assert.ok(await page.locator('#line').isHidden());
+  await page.locator('#native').click();
+  const sent = await page.evaluate(() => window.shared);
+  assert.equal(sent.url, result.origin + result.pathname + '?via=native');
+  assert.match(sent.text, /卓球部.*[？]/s);
+  assert.equal(await page.evaluate(() => window.copied), undefined);
+  const copy = page.locator('#copy');
+  await copy.click();
+  const link = result.origin + result.pathname + '?via=copy';
+  assert.equal(await page.evaluate(() => window.copied), link);
+  assert.equal(await copy.innerText(), 'コピーしました');
+  await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw new Error('denied'); }; });
+  await copy.click();
+  const manual = page.locator('#finish input[readonly]');
+  assert.equal(await manual.inputValue(), link);
+  assert.ok(await manual.evaluate((el) => el.selectionEnd - el.selectionStart === el.value.length));
+  await page.locator('#again').click();
+  await idle(page);
+  assert.equal(await manual.count(), 0);
+  assert.deepEqual(problems, []);
+});
+
+e2e('共有メニューのない端末ではLINEへ送れる。手入力の文字はリンクやLINEの本文に載らない', async (t) => {
+  const { page, close, problems } = await open('/?still&seed=2');
+  t.after(close);
+  await page.evaluate(() => { navigator.share = undefined; });
+  await page.locator('#start').click();
+  for (let i = 0; i < 2; i++) {
+    await answerAs(page, 'tennis');
+    await page.locator('.ans[data-a="0"]').click();
+  }
+  await idle(page);
+  await page.locator('#other-input').fill('テスト学校専用部');
+  await page.locator('#other-input').press('Enter');
+  await idle(page);
+  assert.ok(await page.locator('#native').isHidden());
+  const line = new URL(await page.locator('#line').getAttribute('href'));
+  assert.equal(line.origin + line.pathname, 'https://social-plugins.line.me/lineit/share');
+  assert.match(line.searchParams.get('text'), /当てられなかった/);
+  assert.doesNotMatch(decodeURIComponent(line.href), /テスト学校/);
+  assert.equal(line.searchParams.get('url'), (await xResultLink(page)).replace('?via=x', '?via=line'));
+  assert.deepEqual(problems, []);
+});
+
+e2e('共有元のタイトルは表紙だけ。追試で答えずに終えたら自分の問数を共有し、再挑戦で第1問に戻る', async (t) => {
+  resetDb();
+  const { page, close, problems } = await open(`/r/${packShare('takkyu', '10210011')}?still&seed=4&via=x`);
+  t.after(close);
+  const cover = await page.title();
+  assert.match(cover, /卓球部/);
+  await page.locator('#start').click();
+  await idle(page);
+  const answers = [];
+  for (const prefix of ['', '追試・']) {
+    assert.equal(await page.title(), `${prefix}第${answers.length + 1}問 | 中学の部活、当てます`);
+    while (await screen(page) === 'play') {
+      answers.push([(await currentQuestion(page)).id, -1]);
+      await page.locator('.ans[data-a="-1"]').click();
+      await idle(page);
+    }
+    await page.locator('.ans[data-a="0"]').click();
+    await idle(page);
+  }
+  await page.locator('#skip').click();
+  await idle(page);
+  assert.equal(await page.title(), `${answers.length}問、逃げ切った | 中学の部活、当てます`);
+  await checkXPost(page, `${answers.length}問、逃げ切った。`, 'miss', answers);
+  await page.locator('#again').click();
+  await idle(page);
+  assert.equal(await page.title(), '第1問 | 中学の部活、当てます');
+  assert.equal(await page.locator('meta[property="og:title"]').getAttribute('content'), cover);
+  assert.deepEqual(problems, []);
 });
 
 e2e('答えの並びが付いたリンクを開くと、貼った人の並びが表紙に出て、その並びの画像が付く', async () => {
   const marks = '10210011';
   const token = packShare('takkyu', marks);
   const { page, problems, close } = await open(`/r/${token}?still`);
-  assert.equal((await page.locator('#from').innerText()).replace(/\s/g, ''), 'リンクを貼った人は、卓球部でした');
+  assert.equal(await page.locator('#start').innerText(), '私のも当てて');
+  assert.equal((await page.locator('#from').innerText()).replace(/\s/g, ''), '卓球部、8問でバレた。そっちは？');
   const shown = await page.locator('#sample li').evaluateAll((cells) => cells.map((cell) => cell.querySelector('use')?.getAttribute('href') ?? ''));
-  assert.deepEqual(shown, [...[...marks].map((code) => ({ 1: '#m-yes', 0: '#m-no', 2: '#m-unk' })[code]), ...Array(15 - marks.length).fill('')], '答えた数だけ書き、残りのますは空ける');
+  assert.deepEqual(shown, [...[...marks].map((code) => ({ 1: '#m-yes', 0: '#m-no', 2: '#m-unk' })[code]), '', ''], '実際の並びを最後の行まで表示する');
   const image = await page.locator('meta[property="og:image"]').getAttribute('content');
-  assert.equal(image, `${app.origin}/card/${token}.png`);
+  assert.equal(new URL(image).pathname, `/card/${token}.png`);
   // ブラウザが画像として開ける
   const size = await page.evaluate(async (src) => {
     const img = new Image();
-    img.src = new URL(src).pathname;
+    img.src = src;
     await img.decode();
     return [img.naturalWidth, img.naturalHeight];
   }, image);
@@ -595,25 +949,33 @@ e2e('答えの並びが付いたリンクを開くと、貼った人の並びが
   await close();
 
   // 追試まで進んだ人の並びは、ますを足して全部書く
-  const long = await open(`/r/${packShare('miss', '10'.repeat(9))}?still`);
-  assert.equal(await long.page.locator('#sample li').count(), 20);
-  assert.equal(await long.page.locator('#sample .pen.on').count(), 18);
+  const long = await open(`/r/${packShare('miss', '10'.repeat(11) + '2')}?still`);
+  assert.equal(await long.page.locator('#sample li').count(), 24);
+  assert.equal(await long.page.locator('#sample .pen.on').count(), 23);
+  assert.equal((await long.page.locator('#from').innerText()).replace(/\s/g, ''), '23問、逃げ切った。そっちは？');
+  for (const [width, height] of [[320, 568], [360, 640], [390, 760], [430, 900]]) {
+    await long.page.setViewportSize({ width, height });
+    assert.equal(await long.page.locator('#sample .pen:visible').count(), 23);
+    assert.ok(await noSideScroll(long.page));
+    const box = await long.page.locator('#start').boundingBox();
+    assert.ok(box.y + box.height <= height, `ボタンを画面内に ${width}×${height}`);
+  }
   assert.deepEqual(long.problems, []);
   await long.close();
 });
 
-e2e('みんなの回答がたまると、的中率を出し、推論に混ぜる', async () => {
+e2e('みんなの回答がたまると、プレイ回数と的中率を出し、推論に混ぜる', async () => {
   resetDb();
   const tally = { n: 1300, hit1: 880, hit2: 120, miss: 300, clubs: { takkyu: [200, 148] }, cells: {} };
   app.env.DB.raw.prepare('UPDATE snapshot SET body = ? WHERE id = 1').run(JSON.stringify(tally));
   const { page, close } = await open();
   await page.locator('#crowd').waitFor();
-  assert.equal(await page.locator('#crowd').innerText(), 'これまでに1,300人が挑戦、的中率77%');
+  assert.equal(await page.locator('#crowd').innerText(), 'みんなで1,300回挑戦、的中率77%');
   await page.locator('#start').click();
   await answerAs(page, 'takkyu');
   await page.locator('.ans[data-a="1"]').click();
   await idle(page);
-  assert.equal(await page.locator('#stats').innerText(), '卓球部の的中率74% (200人)');
+  assert.equal(await page.locator('#stats').innerText(), '卓球部の的中率74% (200回)');
   await close();
   resetDb();
 });
@@ -626,6 +988,119 @@ e2e('件数が少ないうちは、的中率を出さない', async () => {
   assert.ok(await page.locator('#crowd').isHidden());
   await close();
   resetDb();
+});
+
+e2e('開いたままの「もう一度」でも、新しい集計を待たずに始め、届いたら次の出題に使う', async (t) => {
+  resetDb();
+  t.after(resetDb);
+  const { page, close, problems } = await open();
+  t.after(close);
+  await page.waitForLoadState('networkidle');
+  let requests = 0;
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  await page.route('**/api/model', async (route) => {
+    requests++;
+    const responses = await gate.promise;
+    await route.fulfill({ json: { n: 50000, hit1: 45000, hit2: 3000, miss: 2000, clubs: {}, cells: {}, responses } });
+  });
+  await page.locator('#start').click();
+  await answerAs(page, 'takkyu');
+  await page.locator('.ans[data-a="1"]').click();
+  await idle(page);
+  assert.equal(requests, 0, '表紙で集計を読んだばかりなら取り直さない');
+
+  await page.clock.setFixedTime(Date.now() + 6 * 60_000);
+  await page.locator('#again').click();
+  await idle(page);
+  const first = await currentQuestion(page);
+  const easy = first.id === 'sunrise' ? 'mame' : 'sunrise';
+  // この1問だけ○×で答えてもらえた集計を、第1問の表示後に返す。
+  gate.resolve(Object.fromEntries(data.QUESTIONS.map(({ id }) => [id, id === easy ? [2000, 0] : [0, 2000]])));
+  await page.waitForFunction(() => document.getElementById('crowd').textContent.includes('50,000'), null, { timeout: 3000 });
+  assert.equal(requests, 1);
+  assert.equal((await currentQuestion(page)).id, first.id, '答えようとしている質問を差し替えない');
+  await page.locator('.ans[data-a="1"]').click();
+  await idle(page);
+  assert.equal((await currentQuestion(page)).id, easy);
+  assert.deepEqual(problems, []);
+});
+
+e2e('集計の取り直しに失敗したら、前回の集計で遊び、次の回に取り直す', async (t) => {
+  resetDb();
+  t.after(resetDb);
+  const tally = { n: 100, hit1: 80, hit2: 10, miss: 10, clubs: {}, cells: {} };
+  app.env.DB.raw.prepare('UPDATE snapshot SET body = ? WHERE id = 1').run(JSON.stringify(tally));
+  const { page, close, problems } = await open();
+  t.after(close);
+  await page.locator('#crowd').waitFor();
+  let requests = 0;
+  await page.route('**/api/model', (route) => ++requests === 1
+    ? route.fulfill({ contentType: 'application/json', body: 'null' })
+    : route.fulfill({ json: { ...tally, n: 101, hit1: 81 } }));
+  await page.clock.setFixedTime(Date.now() + 6 * 60_000);
+  await page.locator('#start').click();
+  await answerAs(page, 'takkyu');
+  await page.locator('.ans[data-a="1"]').click();
+  await idle(page);
+  assert.equal(requests, 1);
+  assert.match(await page.locator('#stats').innerText(), /90% \(100回\)/);
+  await page.locator('#again').click();
+  await page.waitForFunction(() => document.getElementById('crowd').textContent.includes('101回'), null, { timeout: 3000 });
+  assert.deepEqual(problems, []);
+});
+
+e2e('新しく覚えた部活を予想し、的中の記録と共有リンクにも同じ部活と答えが残る', async (t) => {
+  resetDb();
+  t.after(resetDb);
+  const horse = candidateFor('馬術部');
+  const cells = Object.fromEntries(data.QUESTIONS.map(({ id }, i) => [id, { [horse.id]: i * 7 % 19 < 10 ? [3, 0] : [0, 3] }]));
+  const tally = { n: 51, hit1: 0, hit2: 0, miss: 51, additions: [horse], clubs: { [horse.id]: [51, 0] }, cells };
+  app.env.DB.raw.prepare('UPDATE snapshot SET body = ? WHERE id = 1').run(JSON.stringify(tally));
+  const { page, close, problems } = await open('/?still&seed=3');
+  t.after(close);
+  await page.locator('#crowd').waitFor();
+  await page.locator('#start').click();
+  const marks = [];
+  await idle(page);
+  while (await screen(page) === 'play') {
+    const { id } = await currentQuestion(page);
+    const a = cells[id][horse.id][0] ? 1 : 0;
+    marks.push(a);
+    await page.locator(`.ans[data-a="${a}"]`).click();
+    await idle(page);
+  }
+  assert.equal(await page.locator('#guess-text').innerText(), horse.name);
+  await page.locator('.ans[data-a="1"]').click();
+  await idle(page);
+  const [play] = await posted(page, 1);
+  assert.equal(play.truth, horse.id);
+  assert.equal(play.g1, horse.id);
+  assert.equal(play.hit, 1);
+  const link = await xResultLink(page);
+  assert.equal(link, `${app.origin}/r/${packShare(horse.id, marks.join(''))}?via=x`);
+  await page.goto(link + '&still');
+  await idle(page);
+  assert.ok((await page.locator('#from').textContent()).includes(horse.name));
+  assert.equal(await page.locator('#sample .pen.on').count(), marks.length);
+  const image = await page.locator('meta[property="og:image"]').getAttribute('content');
+  assert.equal((await page.request.get(image)).status(), 200);
+  assert.deepEqual(problems, []);
+});
+
+e2e('小さい画面でも的中の直後に共有ともう一度が見える', async (t) => {
+  resetDb();
+  const { page, close } = await open('/?still&seed=5', { ...PHONE, viewport: { width: 320, height: 568 } });
+  t.after(close);
+  await page.locator('#start').click();
+  await answerAs(page, 'handball');
+  await page.locator('.ans[data-a="1"]').click();
+  await idle(page);
+  await page.locator('#thread textarea').waitFor();
+  for (const id of ['share', 'line', 'copy', 'again']) {
+    const box = await page.locator('#' + id).boundingBox();
+    assert.ok(box.height >= 44 && box.y + box.height <= 568, `${id}の下端が${box.y + box.height}px`);
+  }
 });
 
 e2e('小さい画面でも横にはみ出さず、答えのボタンが画面内に収まる', async () => {
@@ -711,9 +1186,9 @@ e2e('どの部活の名前も、判子と重ならず1行で出る', async () =>
 });
 
 e2e('切り出した全字を、配信された書体だけで描ける', async () => {
-  // 共有リンク専用の定型文は、その書体を丸ごと埋めこんでいる /r/miss で調べる。
+  // 共有リンク専用の定型文は、その書体を丸ごと埋めこんでいる 外れの共有ページで調べる。
   const { 'kurenaido-cover': note, ...rest } = usedChars();
-  for (const [path, chars] of [['/', rest], ['/r/miss', { 'kurenaido-cover': note }]]) {
+  for (const [path, chars] of [['/', rest], ['/r/' + packShare('miss', '01021'), { 'kurenaido-cover': note }]]) {
     const { page, close } = await open(path);
     try {
       await page.evaluate(async (chars) => {
@@ -786,8 +1261,8 @@ e2e('どの画面でも、決めた書体で出す文字が端末の書体に落
   let { page, close } = await open();
   await look(page, '表紙', 3);
   await page.locator('#about-open').click();
-  await look(page, 'このゲームについて', 5);
-  await page.locator('#about button').click();
+  await look(page, '遊び方', 5);
+  await page.getByRole('button', { name: '閉じる' }).click();
   await page.locator('#start').click();
   await idle(page);
   await look(page, '質問', 5);
@@ -799,7 +1274,7 @@ e2e('どの画面でも、決めた書体で出す文字が端末の書体に落
   await close();
 
   // 共有されたリンクの表紙
-  ({ page, close } = await open('/r/takkyu?still&seed=4'));
+  ({ page, close } = await open('/r/' + packShare('takkyu', '01021') + '?still&seed=4'));
   assert.ok(await page.locator('#from').isVisible());
   await look(page, '共有されたリンクの表紙', 4);
   await close();
@@ -851,24 +1326,177 @@ e2e('動きを止めない設定でも、同じ流れで最後まで進む', asy
   assert.equal(await page.locator('#finish').evaluate((n) => getComputedStyle(n).opacity), '1');
   assert.equal(await page.locator('#stamp').evaluate((n) => getComputedStyle(n).opacity), '1');
   assert.deepEqual(await page.evaluate(() => document.getAnimations().length), 0, '動きがすべて終わっている');
-  assert.equal(await page.locator('#clinch .pen:not(.on)').count(), 0, '決め手の印がすべて書かれている');
+  assert.ok(await page.locator('#thread textarea').isVisible());
   assert.equal((await posted(page, 1)).length, 1);
   assert.equal(JSON.parse(plays(app.env)[0].answers).length, pressed.length);
   assert.deepEqual(problems, []);
   await close();
 });
 
-e2e('このゲームについてを開いて閉じられる', async () => {
-  const { page, close } = await open();
+e2e('遊び方では短い一言と3つの答えだけを案内し、そのまま遊べる', async (t) => {
+  const { page, close } = await open('/?still', { ...PHONE, viewport: { width: 320, height: 568 } });
+  t.after(close);
   await page.locator('#about-open').click();
-  assert.ok(await page.locator('#about').isVisible());
-  const lists = await page.locator('#about .about-items').evaluateAll((uls) => uls.map((ul) => [...ul.children].map((li) => li.textContent.trim())));
-  assert.deepEqual(lists, [['質問への答え', '判定した部活', '教えてもらった正解'], ['名前', '学校名', '位置情報']], '記録するものと、しないものを箇条書きで出す');
-  assert.deepEqual(await page.locator('#about h3').allInnerTexts(), ['記録するもの', '記録しないもの', '使いみち']);
-  assert.doesNotMatch(await page.locator('#about').innerText(), /種類|License|書体/, '遊ぶ人が知る必要のないことは書かない');
-  await page.locator('#about button').click();
-  assert.ok(await page.locator('#about').isHidden());
-  await close();
+  const dialog = page.getByRole('dialog', { name: '遊び方' });
+  assert.ok(await dialog.isVisible());
+  const copy = (await dialog.innerText()).replace(/\s/g, '');
+  assert.match(copy, /中学の部活.*質問/);
+  assert.ok(copy.length <= 60, copy);
+  assert.deepEqual(await dialog.locator('li').allInnerTexts(), ['はい', 'いいえ', 'わからない']);
+  assert.ok(await dialog.evaluate((d) => d.scrollHeight === d.clientHeight && d.scrollWidth === d.clientWidth));
+  assert.equal(await dialog.locator('.privacy[open], input').count(), 0);
+  await dialog.locator('.privacy summary').click();
+  assert.ok(await dialog.locator('a[href^="https://tools.google.com/dlpage/gaoptout"]').isVisible());
+  await dialog.getByRole('button', { name: '閉じる' }).click();
+  await page.locator('#about-open').click();
+  assert.equal(await dialog.locator('.privacy[open]').count(), 0);
+  await dialog.getByRole('button', { name: 'はじめる' }).click();
+  await idle(page);
+  assert.ok(await dialog.isHidden());
+  assert.equal(await screen(page), 'play');
+});
+
+e2e('的中の下に部活ごとのあるあるが並ぶ。2台で投稿、いいね、取り消し、削除を試す', async (t) => {
+  resetDb();
+  const hit = async (seed, width) => {
+    const { page, close } = await open('/?still&seed=' + seed, { ...PHONE, viewport: { width, height: 720 } });
+    t.after(close);
+    assert.equal(await page.locator('#thread textarea').count(), 0);
+    await page.locator('#start').click();
+    await answerAs(page, 'takkyu');
+    await page.locator('.ans[data-a="1"]').click();
+    await page.locator('#thread h2').waitFor({ timeout: 5000 });
+    await page.locator('#thread textarea').waitFor({ timeout: 5000 });
+    assert.ok(await noSideScroll(page));
+    const form = page.locator('#thread form');
+    assert.equal(await form.getByRole('textbox').evaluate((el) => document.getElementById(el.getAttribute('aria-describedby'))?.textContent), '部活名と本文が公開されます');
+    assert.ok(await form.getByRole('button', { name: '匿名で投稿' }).isVisible());
+    const heading = await page.getByRole('heading', { name: '結果を共有' }).boundingBox();
+    const actions = await page.getByRole('group', { name: '結果を共有' }).boundingBox();
+    const thread = await page.locator('#thread').boundingBox();
+    assert.ok(heading.y + heading.height < actions.y && actions.y + actions.height + 16 <= thread.y, '結果の共有とあるあるを余白で区切る');
+    return page;
+  };
+  const first = await hit(4, 320);
+  assert.equal(await first.locator('#thread article').count(), 0);
+  const text = 'ラバーを貼り替えた日は、まず友達に触らせたくなる。';
+  await first.locator('#thread textarea').fill(text);
+  await first.locator('#thread button[type="submit"]').click();
+  await first.locator('#thread article').waitFor();
+  assert.ok(await first.locator('#thread textarea').isHidden());
+  assert.ok(await first.getByRole('heading', { name: '結果を共有' }).isVisible());
+  assert.ok(await noSideScroll(first));
+  const second = await hit(9, 390);
+  assert.equal(await second.locator('#thread article p').textContent(), text);
+  assert.equal(await second.locator('#thread .remove').count(), 0);
+  const like = second.locator('#thread .like');
+  await like.click();
+  await second.locator('#thread .like[aria-pressed="true"]').waitFor();
+  assert.equal(await like.innerText(), '1');
+  assert.match(await like.getAttribute('aria-label'), /いいね/);
+  assert.doesNotMatch(await second.locator('#thread').innerText(), /通報|いいね|個人名|学校名/);
+  assert.equal(await second.locator('.post-controls small').innerText(), '部活名と本文が公開されます');
+  const story = await second.locator('#thread article').boundingBox();
+  const share = await second.locator('#share').boundingBox();
+  assert.ok(share.y < story.y && story.y + story.height <= 720, '共有の下の、スクロールなしで読める位置に最初の投稿を出す');
+  await like.click();
+  await second.locator('#thread .like[aria-pressed="false"]').waitFor();
+  assert.equal(await like.innerText(), '0');
+  const postId = await second.locator('#thread article').getAttribute('data-id');
+  const shared = await second.context().newPage();
+  await shared.goto(app.origin + '/aruaru/' + postId);
+  await shared.locator('.like').waitFor();
+  const image = await shared.locator('meta[property="og:image"]').getAttribute('content');
+  assert.equal(await shared.locator('meta[name="twitter:image:alt"]').getAttribute('content'), '卓球部あるある。' + text);
+  assert.deepEqual(await shared.evaluate(async (url) => {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return [img.naturalWidth, img.naturalHeight];
+  }, image), [1200, 630]);
+  assert.equal(await shared.locator('.like').innerText(), '0');
+  assert.doesNotMatch(await shared.locator('#thread').innerText(), /通報|いいね|削除/);
+  assert.equal(await shared.locator('#ga-off').count(), 0);
+  assert.equal(await shared.locator('a[href^="https://tools.google.com/dlpage/gaoptout"]').count(), 1);
+  await shared.close();
+  first.once('dialog', (dialog) => dialog.accept());
+  await first.locator('#thread .remove').click();
+  await first.locator('#thread textarea').waitFor();
+  assert.equal((await first.request.get(image)).status(), 404);
+  assert.equal(await first.locator('#thread article').count(), 0);
+  await second.locator('#again').click();
+  await idle(second);
+  assert.equal(await second.locator('#thread article').count(), 0);
+});
+
+e2e('あるあるが多くても上位の投稿からすぐ書き足せて、続きもすべて読める', async (t) => {
+  resetDb();
+  const db = app.env.DB.raw;
+  for (let i = 1; i <= 14; i++) {
+    const play = db.prepare(`INSERT INTO plays(pid,v,answers,n,g1,truth,hit)
+      VALUES (?, 'test', '[]', 5, 'takkyu', 'takkyu', 1)`).run('test' + i);
+    const row = db.prepare("INSERT INTO aruaru(play_id, club, author, body) VALUES (?, 'takkyu', 'test', ?)")
+      .run(play.lastInsertRowid, '卓球のあるあるその' + i);
+    if (i <= 2) db.prepare("INSERT INTO reactions(post_id, actor, kind) VALUES (?, 'test', 'like')").run(row.lastInsertRowid);
+  }
+  const { page, close } = await open();
+  t.after(close);
+  await page.locator('#start').click();
+  await answerAs(page, 'takkyu');
+  await page.locator('.ans[data-a="1"]').click();
+  const thread = page.locator('#thread');
+  const posts = thread.locator('article p');
+  await thread.locator('textarea').waitFor();
+  assert.deepEqual(await posts.allTextContents(), ['卓球のあるあるその2', '卓球のあるあるその1']);
+  const shareY = () => page.locator('#share').evaluate((button) => button.getBoundingClientRect().top + scrollY);
+  const initial = await shareY();
+  assert.ok(initial < (await thread.boundingBox()).y);
+  const text = '台を片付けた瞬間にもう一試合したくなる';
+  await thread.locator('textarea').fill(text);
+  await thread.locator('button[type="submit"]').click();
+  await thread.locator('.remove').waitFor();
+  assert.ok((await posts.allTextContents()).includes(text));
+  for (let i = 0; i < 2 && await thread.locator('.more').isVisible(); i++) {
+    await thread.locator('.more').click();
+    await page.waitForFunction(() => !document.querySelector('#thread .more').disabled);
+  }
+  await thread.locator('.more').waitFor({ state: 'hidden', timeout: 5000 });
+  assert.equal(new Set(await posts.allTextContents()).size, 15);
+  assert.equal(await shareY(), initial, '投稿をすべて開いても、結果の共有は遠くならない');
+});
+
+e2e('未収録の部名は公開への明示的な同意を求める。名前を直したら同意を引き継がない', async (t) => {
+  resetDb();
+  const { page, close } = await open('/?still&seed=2');
+  t.after(close);
+  await page.locator('#start').click();
+  for (let i = 0; i < 2; i++) {
+    await answerAs(page, 'tennis');
+    await page.locator('.ans[data-a="0"]').click();
+  }
+  await idle(page);
+  const input = page.locator('#other-input');
+  await input.fill('コーフボール部');
+  const check = page.locator('#propose');
+  assert.ok(await check.isVisible());
+  assert.ok(!await check.isChecked());
+  await check.check();
+  await input.fill('キンボール部');
+  assert.ok(!await check.isChecked());
+  await input.fill('田中太郎部');
+  assert.ok(await check.isHidden());
+  await input.fill('男子ホッケー部');
+  assert.ok(await check.isHidden());
+  await input.fill('水中ホッケー部');
+  assert.ok(await check.isVisible());
+  await check.check();
+  const sent = page.waitForResponse((r) => r.url().endsWith('/api/plays'));
+  await input.press('Enter');
+  assert.equal((await sent).status(), 200);
+  await idle(page);
+  assert.equal(plays(app.env)[0].suggested_name, '水中ホッケー部');
+  assert.equal(await page.locator('#guess-text').innerText(), '水中ホッケー部');
+  assert.ok(await page.locator('#thread').isHidden());
 });
 
 e2e('1ファイル版は、通信なしで最後まで遊べる', async () => {
@@ -884,6 +1512,7 @@ e2e('1ファイル版は、通信なしで最後まで遊べる', async () => {
     page.on('console', (m) => m.type() === 'error' && problems.push(`console: ${m.text()}`));
     page.on('request', (r) => requests.push(r.url().slice(0, 40)));
     await page.goto(`${pathToFileURL(file).href}?still&seed=4`);
+    assert.equal(await page.locator('a[href="/aruaru/"],link[rel="canonical"]').count(), 0);
     await page.evaluate(() => document.fonts.ready);
     await idle(page);
     const fonts = await page.evaluate(async () => {
@@ -899,8 +1528,17 @@ e2e('1ファイル版は、通信なしで最後まで遊べる', async () => {
     await idle(page);
     assert.equal(await page.locator('#stamp title').textContent(), '的中');
     const share = await shareOf(page);
-    assert.equal(share.searchParams.get('url'), null, '戻ってくる先が無いので、リンクは付けない');
-    assert.match(share.searchParams.get('text'), /^中学の部活、\d+問で当てられた。/);
+    const count = await page.locator('#cells li').count();
+    assert.deepEqual([...share.searchParams], [['text', `卓球部だったの、${count}問でバレた。\n\n#中学の部活当てます`]]);
+    await page.locator('#again').click();
+    for (let i = 0; i < 2; i++) {
+      await answerAs(page, 'tennis');
+      await page.locator('.ans[data-a="0"]').click();
+    }
+    await idle(page);
+    await page.locator('.chip').first().click();
+    await idle(page);
+    assert.doesNotMatch(await page.locator('#memo').innerText(), /覚え|記録/);
     assert.deepEqual(requests.filter((u) => !u.startsWith('file:') && !u.startsWith('data:')), [], 'ファイルの外に何も取りに行かない');
     assert.deepEqual(problems, []);
     await context.close();

@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import worker, { parsePlay, aggregate, ogTags } from '../src/worker.js';
+import worker, { parsePlay, aggregate } from '../src/worker.js';
 import * as data from '../public/data.js';
-import { buildModel } from '../public/engine.js';
+import { buildModel, Game, mulberry32 } from '../public/engine.js';
+import { packShare, slugCode, unpackShare } from '../public/share.js';
+import { additions, candidateFor, formerIds } from '../src/learned.js';
 import { makeEnv, plays as rows } from '../scripts/lib/app.mjs';
 import sharedFonts from '../src/club-fonts.json' with { type: 'json' };
 
@@ -36,7 +38,8 @@ test('的中した遊びを記録する', async () => {
   assert.equal(row.hit, 1);
   assert.equal(row.n, 5);
   assert.deepEqual(JSON.parse(row.answers)[0], ['window', 1]);
-  assert.deepEqual(Object.keys(row).sort(), ['answers', 'created_at', 'g1', 'g2', 'hit', 'id', 'n', 'pid', 'truth', 'truth_other', 'v'], '決めた項目のほかは保存しない');
+  assert.equal(row.correction_id, null);
+  assert.deepEqual(Object.keys(row).sort(), ['answers', 'correction_id', 'created_at', 'g1', 'g2', 'hit', 'id', 'n', 'pid', 'suggested_name', 'truth', 'truth_other', 'v'], '決めた項目のほかは保存しない');
 });
 
 test('おかしな内容は受けつけない', async () => {
@@ -46,7 +49,7 @@ test('おかしな内容は受けつけない', async () => {
     { v: 'x'.repeat(21) },
     { answers: [] },
     { answers: [['window', 1]] }, // 質問が少なすぎる
-    { answers: Array.from({ length: 19 }, (_, i) => [data.QUESTIONS[i].id, 1]) }, // 多すぎる
+    { answers: Array.from({ length: 24 }, (_, i) => [data.QUESTIONS[i].id, 1]) }, // 多すぎる
     { answers: [['nope', 1], ['gut', 0], ['makeshinpan', 1], ['outdoor', 0], ['joshi', 1]] },
     { answers: [['window', 1], ['window', 0], ['makeshinpan', 1], ['outdoor', 0], ['joshi', 1]] }, // 同じ質問が2度
     { answers: [['window', 2], ['gut', 0], ['makeshinpan', 1], ['outdoor', 0], ['joshi', 1]] },
@@ -128,11 +131,13 @@ test('記録を数え上げて、推論に混ぜられる形で返す', async ()
   await post(env, base({ hit: 2, guesses: ['tennis', 'badminton'], truth: 'badminton' }));
   await post(env, base({ hit: 0, guesses: ['takkyu', 'badminton'], truth: 'tennis' }));
   await post(env, base({ hit: 0, guesses: ['takkyu', 'badminton'], truth: null }));
-  await post(env, base({ hit: 0, guesses: ['takkyu', 'badminton'], truth: 'other', other: '馬術部' }));
+  await post(env, base({ hit: 0, guesses: ['takkyu', 'badminton'], truth: 'other', other: '架空中学の秘密部' }));
 
   // 届いたばかりの記録は、正解が足されるかもしれないので、まだ数えない
   assert.equal(await aggregate(env, Date.now()), 0);
-  assert.deepEqual(await (await call(env, '/api/model')).json(), { n: 0, hit1: 0, hit2: 0, miss: 0, clubs: {}, cells: {} });
+  assert.deepEqual(await (await call(env, '/api/model')).json(), {
+    n: 0, hit1: 0, hit2: 0, miss: 0, clubs: {}, cells: {}, responses: {}, mistakes: {},
+  });
 
   const later = Date.now() + 10 * 60_000;
   assert.equal(await aggregate(env, later), 44);
@@ -147,7 +152,12 @@ test('記録を数え上げて、推論に混ぜられる形で返す', async ()
   assert.equal(tally.miss, 3);
   assert.deepEqual(tally.clubs, { takkyu: [40, 40], badminton: [1, 1], tennis: [1, 0] });
   assert.deepEqual(tally.cells.window, { takkyu: [0, 40], badminton: [1, 0], tennis: [1, 0] });
-  assert.equal(tally.cells.joshi, undefined, '「わからない」は数えない');
+  assert.equal(tally.cells.joshi, undefined, '△を部活ごとの○×に混ぜない');
+  assert.deepEqual(tally.responses.joshi, [0, 44], '正解が分からなかった回も、答えやすさには使う');
+  assert.deepEqual(tally.responses.window, [44, 0]);
+  assert.deepEqual(tally.mistakes, {
+    tennis: { badminton: 1 }, takkyu: { tennis: 1 }, badminton: { tennis: 1 },
+  }, '正解が分かった回だけ、初回と追試で違う部活を予想した数を残す');
 
   // ブラウザと同じ手順で混ぜると、実測に寄る
   const q = data.QUESTIONS.findIndex((x) => x.id === 'window');
@@ -158,7 +168,250 @@ test('記録を数え上げて、推論に混ぜられる形で返す', async ()
   // あとから増えたぶんだけを足す
   await post(env, base());
   assert.equal(await aggregate(env, later + 10 * 60_000), 1);
-  assert.equal((await (await call(env, '/api/model')).json()).n, 45);
+  const next = await (await call(env, '/api/model')).json();
+  assert.equal(next.n, 45);
+  assert.deepEqual(next.responses.joshi, [0, 45]);
+  assert.deepEqual(next.mistakes, tally.mistakes);
+});
+
+test('以前の回答も集計し直し、削除した質問と意味を変えた質問は学習に使わない', async () => {
+  const env = makeEnv();
+  await post(env, base());
+  const retired = ['kanji', 'wind', 'ink', 'musicplay', 'place'];
+  const answers = [['window', 1], ...retired.map((id) => [id, 1])];
+  env.DB.raw.prepare('UPDATE plays SET answers = ?, n = ?').run(JSON.stringify(answers), answers.length);
+  env.DB.raw.prepare('UPDATE snapshot SET last_play_id=1, body=?').run(JSON.stringify({
+    version: 2, registry: '', n: 1, hit1: 1, hit2: 0, miss: 0,
+    cells: { kanji: { takkyu: [1, 0] } }, additions: [{ id: 'club:クイズ部', name: 'クイズ部' }],
+  }));
+  const interim = await (await call(env, '/api/model')).json();
+  assert.equal(interim.hit1, 1, '再集計までの間も全体の成績を表示する');
+  assert.deepEqual(interim.cells, {});
+  assert.equal(interim.additions, undefined, '旧版で追加された候補を重ねない');
+  assert.equal(await aggregate(env, Date.now() + 900_000), 1);
+  const tally = await (await call(env, '/api/model')).json();
+  assert.deepEqual(tally.cells, { window: { takkyu: [1, 0] } });
+  assert.deepEqual(tally.responses, { window: [1, 0] });
+});
+
+test('新しい部活の表記をまとめる。入力の一部だけを拾ったり、既存の別名と二重に登録したりしない', () => {
+  assert.equal(candidateFor(' 物理部 ').name, '物理部');
+  assert.equal(candidateFor('物理同好会').id, candidateFor('物理').id);
+  assert.equal(candidateFor('ﾌｯﾄｻﾙ部').name, 'フットサル部');
+  assert.equal(candidateFor('馬術部').id, candidateFor('乗馬クラブ').id);
+  for (const text of ['馬術部の山田', 'テスト学校専用部', '卓球部', 'ブラスバンド', '野球部<script>', 'abc@物理部', '物理部 (電気部)', '__proto__']) {
+    assert.equal(candidateFor(text), undefined, text);
+  }
+  const slugs = [...data.CLUBS.map((c) => c.id), 'miss', ...additions.keys(), ...formerIds.keys()];
+  assert.equal(new Set(slugs.map(slugCode)).size, slugs.length, '共有の符号は新しい部活どうしでも重ならない');
+  for (const club of additions.values()) {
+    assert.ok(club.near.every((id) => data.CLUBS.some((c) => c.id === id)), club.name);
+    assert.equal(unpackShare(packShare(club.id, '01021'), slugs)?.slug, club.id);
+  }
+});
+
+test('初期候補に加えた部は、古い正解・訂正・間違いを引き継いで1つの候補にする', async () => {
+  const env = makeEnv();
+  const old = 'club:クイズ部';
+  await post(env, base({ guesses: [old], truth: old }));
+  await post(env, base({ guesses: ['quiz'], truth: 'quiz' }));
+  await post(env, base({ guesses: ['takkyu', 'tennis'], hit: 0, truth: 'other', other: 'クイズ研究部' }));
+  await post(env, base({ guesses: ['takkyu', 'tennis'], hit: 0, truth: 'suiei', other: '水球部' }));
+  await post(env, base({ guesses: [old, 'takkyu'], hit: 2, truth: 'takkyu' }));
+  // すでに記録済みの行は、今の parsePlay を通らず旧IDのまま残っている。
+  env.DB.raw.exec("UPDATE plays SET truth='club:クイズ部', g1='club:クイズ部' WHERE id=1");
+  env.DB.raw.exec("UPDATE plays SET g1='club:クイズ部' WHERE id=5");
+  assert.equal(await aggregate(env, Date.now() + 600_000), 5);
+  const tally = await (await call(env, '/api/model')).json();
+  assert.deepEqual(tally.clubs, { quiz: [3, 2], waterpolo: [1, 0], takkyu: [1, 1] });
+  assert.deepEqual(tally.cells.window.quiz, [3, 0]);
+  assert.deepEqual(tally.mistakes.quiz, { takkyu: 1 });
+  assert.equal(buildModel(data, tally).C, data.CLUBS.length);
+  assert.equal(parsePlay(base({ guesses: [old, 'quiz'], truth: 'quiz', hit: 2 })), null);
+  const shared = await call(env, '/r/' + packShare(old, '01021'));
+  assert.equal(shared.status, 200);
+  assert.match(await shared.text(), /クイズ研究部/);
+});
+
+test('旧集計を作り直し、近い部活に入っていた正解と未知の正解を独立した予想に使う', async () => {
+  const env = makeEnv();
+  const miss = { hit: 0, guesses: ['takkyu', 'tennis'] };
+  const secret = 'テスト学校専用部';
+  await post(env, base({ ...miss, truth: 'kagaku', other: '物理部' }));
+  env.DB.raw.prepare('UPDATE snapshot SET last_play_id=1, body=?').run(JSON.stringify({ n: 1, miss: 1, clubs: { kagaku: [1, 0] }, cells: {} }));
+  const later = Date.now() + 900_000;
+  assert.equal(await aggregate(env, later), 1);
+  assert.equal(await aggregate(env, later), 0);
+  const physics = candidateFor('物理部');
+  const riding = candidateFor('馬術部');
+  const first = await (await call(env, '/api/model')).json();
+  assert.deepEqual(first.clubs, { [physics.id]: [1, 0] });
+  assert.equal(first.additions.length, 1);
+  assert.ok(buildModel(data, first).clubs.some((c) => c.name === '物理部'));
+  await post(env, base({ ...miss, truth: 'other', other: '馬術部' }));
+  await post(env, base({ ...miss, truth: 'other', other: '乗馬クラブ' }));
+  await post(env, base({ ...miss, truth: 'other', other: secret }));
+  assert.equal(await aggregate(env, later), 3);
+  const result = await (await call(env, '/api/model')).json();
+  assert.equal(result.n, 4);
+  assert.equal(result.additions.length, 2);
+  assert.deepEqual(result.clubs[riding.id], [2, 0]);
+  assert.deepEqual(result.cells.window[riding.id], [2, 0]);
+  assert.equal(result.cells.joshi, undefined);
+  assert.ok(!JSON.stringify(result).includes(secret));
+  assert.ok(!JSON.stringify(result).includes('乗馬クラブ'));
+  const model = buildModel(data, result);
+  assert.equal(model.C, data.CLUBS.length + 2);
+  assert.ok(model.p.every((x) => Number.isFinite(x) && x > 0 && x < 1));
+  assert.equal(data.CLUBS.length, buildModel(data).C, '別の回のモデルを変えない');
+  const hit = base({ truth: physics.id, guesses: [physics.id] });
+  assert.equal((await post(env, hit)).status, 200);
+  assert.equal(await aggregate(env, later), 1);
+  assert.deepEqual((await (await call(env, '/api/model')).json()).clubs[physics.id], [2, 1]);
+  const token = packShare(physics.id, '102101');
+  const html = await (await call(env, '/r/' + token)).text();
+  assert.ok(html.includes('物理部、'));
+  assert.ok(html.includes('物理部と当てられました'));
+  assert.ok(html.includes('/card/' + token + '.png'));
+  assert.equal((await call(env, '/card/' + token + '.png')).status, 200);
+});
+
+test('正解の入力より集計が先に済んだ場合も遭遇回数を増やさずに学習する', async () => {
+  const env = makeEnv();
+  const miss = base({ hit: 0, guesses: ['takkyu', 'tennis'], truth: null });
+  await post(env, miss);
+  const later = Date.now() + 900_000;
+  await aggregate(env, later);
+  await post(env, { ...miss, truth: 'other', other: '馬術部' });
+  await aggregate(env, later);
+  const result = await (await call(env, '/api/model')).json();
+  assert.equal(result.n, 1);
+  const horse = candidateFor('馬術部').id;
+  assert.deepEqual(result.clubs[horse], [1, 0]);
+  assert.deepEqual(result.mistakes, { takkyu: { [horse]: 1 }, tennis: { [horse]: 1 } });
+  assert.deepEqual(result.responses.joshi, [0, 1], '正解が届く前の△を二重に数えない');
+});
+
+test('1回の集計の上限を超える履歴でも、遅れた訂正で直近の学習が消えない', async () => {
+  const env = makeEnv();
+  const later = Date.now() + 900_000;
+  const miss = base({ hit: 0, guesses: ['takkyu', 'tennis'], truth: null });
+  await post(env, miss);
+  env.DB.raw.exec(`
+    WITH RECURSIVE nums(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM nums WHERE i<20000)
+    INSERT INTO plays (pid, v, answers, n, g1, truth, hit)
+    SELECT 'old-' || i, v, answers, n, 'tennis', 'tennis', 1 FROM nums, plays WHERE plays.id=1`);
+  await post(env, base({ truth: 'karuta', guesses: ['karuta'] }));
+  assert.equal(await aggregate(env, later) + await aggregate(env, later), 20002);
+  const correction = { ...miss, truth: 'basket' };
+  await post(env, correction);
+  await post(env, correction);
+  await aggregate(env, later);
+  const result = await (await call(env, '/api/model')).json();
+  assert.equal(result.n, 20002);
+  assert.deepEqual(result.clubs.karuta, [1, 1]);
+  assert.deepEqual(result.clubs.basket, [1, 0]);
+  assert.deepEqual(result.cells.window.basket, [1, 0]);
+  assert.deepEqual(result.responses.joshi, [0, 20002]);
+  assert.equal(await aggregate(env, later), 0);
+});
+
+test('集計前の正解、集計後の順不同の訂正、再送、再集計でも部ごとに1回ずつ学ぶ', async () => {
+  const env = makeEnv();
+  const later = Date.now() + 900_000;
+  const misses = Array.from({ length: 4 }, () => base({ hit: 0, guesses: ['takkyu', 'tennis'], truth: null }));
+  for (const miss of misses) await post(env, miss);
+  const correct = (i, truth) => post(env, { ...misses[i], truth });
+  await correct(1, 'igo');
+  await aggregate(env, later);
+  await correct(2, 'karuta');
+  await correct(0, 'basket');
+  await correct(2, 'karuta');
+  assert.deepEqual(rows(env).map((r) => r.correction_id), [2, null, 1, null]);
+  await post(env, base());
+  await aggregate(env, later);
+  const model = async () => (await call(env, '/api/model')).json();
+  const tally = await model();
+  assert.equal(tally.n, 5);
+  assert.equal(tally.miss, 4);
+  assert.deepEqual(tally.clubs, { igo: [1, 0], karuta: [1, 0], basket: [1, 0], takkyu: [1, 1] });
+  assert.deepEqual(tally.responses.joshi, [0, 5]);
+  assert.deepEqual(tally.mistakes.tennis, { igo: 1, karuta: 1, basket: 1 });
+  await correct(3, 'shogi');
+  // 集計方法が変わった場合は、まだ反映されていない訂正も含めて読み直す。
+  env.DB.raw.exec("UPDATE snapshot SET body = '{}'");
+  await aggregate(env, later);
+  assert.equal(await aggregate(env, later), 0);
+  assert.deepEqual((await model()).clubs, { ...tally.clubs, shogi: [1, 0] });
+});
+
+test('訂正を数回に分けて読み、集計が同時に走っても同じ訂正を重ねない', async () => {
+  const env = makeEnv();
+  const later = Date.now() + 900_000;
+  await post(env, base({ hit: 0, guesses: ['takkyu', 'tennis'], truth: null }));
+  env.DB.raw.exec(`
+    WITH RECURSIVE nums(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM nums WHERE i<2000)
+    INSERT INTO plays (pid, v, answers, n, g1, g2, hit)
+    SELECT 'miss-' || i, v, answers, n, g1, g2, 0 FROM nums, plays WHERE plays.id=1`);
+  assert.equal(await aggregate(env, later), 2001);
+  env.DB.raw.exec("UPDATE plays SET truth='karuta', correction_id=2002-id");
+  const counts = await Promise.all([aggregate(env, later), aggregate(env, later)]);
+  const remainder = await aggregate(env, later);
+  assert.equal(counts[0] + counts[1] + remainder, 2001);
+  assert.equal(await aggregate(env, later), 0);
+  const tally = await (await call(env, '/api/model')).json();
+  assert.equal(tally.n, 2001);
+  assert.deepEqual(tally.responses.joshi, [0, 2001]);
+  assert.deepEqual(tally.cells.window.karuta, [2001, 0]);
+  assert.equal(tally.mistakes.tennis.karuta, 2001);
+});
+
+test('集計の読み取りと保存の間に届いた正解も、次の集計で一度だけ学ぶ', async () => {
+  const env = makeEnv();
+  const later = Date.now() + 900_000;
+  await post(env, base());
+  await aggregate(env, later);
+  const miss = base({ hit: 0, guesses: ['takkyu', 'tennis'], truth: null });
+  await post(env, miss);
+  const prepare = env.DB.prepare;
+  env.DB.prepare = (sql) => {
+    const statement = prepare(sql);
+    if (sql.includes('FROM plays WHERE id >')) {
+      const read = statement.all;
+      statement.all = async () => {
+        const result = await read();
+        env.DB.prepare = prepare;
+        assert.equal((await post(env, { ...miss, truth: 'basket' })).status, 200);
+        return result;
+      };
+    }
+    return statement;
+  };
+  await aggregate(env, later);
+  await aggregate(env, later);
+  const result = await (await call(env, '/api/model')).json();
+  assert.equal(result.n, 2);
+  assert.deepEqual(result.clubs.basket, [1, 0]);
+  assert.deepEqual(result.cells.window.basket, [1, 0]);
+  assert.deepEqual(result.responses.joshi, [0, 2]);
+  assert.equal(await aggregate(env, later), 0);
+});
+
+test('新しい部活の回答を重ねると、その傾向に合う別の人に実際にその部活を予想できる', async () => {
+  const env = makeEnv();
+  const answers = data.QUESTIONS.map(({ id }, i) => [id, (i * 7 % 19) < 10 ? 1 : 0]);
+  for (let start = 0; start < answers.length; start += 15) {
+    for (let n = 0; n < 3; n++) {
+      const subset = answers.slice(start, start + 15);
+      const body = base({ answers: subset.length < 5 ? answers.slice(-5) : subset, hit: 0, guesses: ['takkyu', 'tennis'], truth: 'other', other: '馬術部' });
+      assert.equal((await post(env, body)).status, 200);
+    }
+  }
+  await aggregate(env, Date.now() + 900_000);
+  const model = buildModel(data, await (await call(env, '/api/model')).json());
+  const game = new Game(model, mulberry32(3));
+  while (game.state === 'ask') game.answer(answers[game.question][1]);
+  assert.equal(model.clubs[game.guess]?.name, '馬術部');
 });
 
 test('10分ごとの実行で数え上げる', async () => {
@@ -172,7 +425,8 @@ test('10分ごとの実行で数え上げる', async () => {
 
 test('表紙の CSS とタップの受け付けは、その本文のハッシュだけを CSP で許可する', async () => {
   const env = makeEnv();
-  for (const path of ['/', ...data.CLUBS.map((club) => '/r/' + club.id), '/r/archery/', '/r/miss', '/r/unknown']) {
+  for (const slug of ['', ...data.CLUBS.map((club) => club.id), 'miss', 'unknown']) {
+    const path = slug ? '/r/' + packShare(slug, '01021') : '/';
     const res = await call(env, path);
     const html = await res.text();
     const csp = res.headers.get('content-security-policy');
@@ -186,20 +440,20 @@ test('表紙の CSS とタップの受け付けは、その本文のハッシュ
       assert.ok(csp.includes(`${tag}-src 'self' 'sha256-${hash}';`), tag);
     }
     assert.doesNotMatch(html, /<link rel="stylesheet"|src="\/(?:data|engine)\.js"/);
-    const club = data.CLUBS.find((c) => c.id === path.split('/')[2]);
-    const shared = club || path === '/r/miss';
+    const club = data.CLUBS.find((c) => c.id === slug);
+    const shared = club || slug === 'miss';
     assert.equal(html.match(/data:font\/woff2;base64,/g)?.length, shared ? 2 : 1, path);
     if (club) assert.ok(html.includes(sharedFonts.clubs[club.name]), 'リンクの部名を初回の HTML に入れる');
-    if (path === '/r/miss') assert.ok(html.includes(sharedFonts.miss));
+    if (slug === 'miss') assert.ok(html.includes(sharedFonts.miss));
   }
 });
 
-test('日本で日付が替わった直後から、表紙の HTML にその日の和暦が入る', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2019-04-30T14:59:59Z') });
+test('通常の表紙にも共有リンクにも右上の日付を入れない', async () => {
   const env = makeEnv();
-  assert.match(await (await call(env, '/')).text(), /<time [^>]*datetime="2019-04-30">平成31年4月30日<\/time>/);
-  t.mock.timers.tick(1000);
-  assert.match(await (await call(env, '/r/takkyu')).text(), /<time [^>]*datetime="2019-05-01">令和元年5月1日<\/time>/);
+  for (const path of ['/', '/r/' + packShare('takkyu', '01021'), '/r/' + packShare('miss', '01021')]) {
+    const html = await (await call(env, path)).text();
+    assert.doesNotMatch(html, /<time\b|head-date|id="date"|令和[0-9元]+年/);
+  }
 });
 
 test('共有ページは、部活ごとの見出しと画像を入れて返す', async () => {
@@ -210,24 +464,28 @@ test('共有ページは、部活ごとの見出しと画像を入れて返す',
   assert.doesNotMatch(home, /<!--og-->/);
   assert.match(home, /<h1 class="title">/, '画面の中身はそのまま');
 
-  const res = await call(env, '/r/takkyu');
+  const token = packShare('takkyu', '01021');
+  const res = await call(env, '/r/' + token);
   assert.match(res.headers.get('content-type'), /text\/html/);
   assert.match(res.headers.get('cache-control'), /no-transform/);
   const shared = await res.text();
   assert.match(shared, /<meta property="og:title" content="卓球部と当てられました \| 中学の部活、当てます">/);
-  assert.match(shared, /content="https:\/\/bukatsu\.example\/og\/takkyu\.png"/);
-  assert.match(shared, /content="https:\/\/bukatsu\.example\/r\/takkyu"/);
+  assert.ok(shared.includes(`content="https://bukatsu.example/card/${token}.png?v=`));
+  assert.ok(shared.includes(`content="https://bukatsu.example/r/${token}"`));
 
-  assert.match(await (await call(env, '/r/miss')).text(), /og\/miss\.png/);
+  const miss = packShare('miss', '01021');
+  assert.ok((await (await call(env, '/r/' + miss)).text()).includes('/card/' + miss + '.png'));
   assert.match(await (await call(env, '/r/zzz')).text(), /og\/default\.png/, '知らない名前は、ふつうの見出しで返す');
   assert.equal((await call(env, '/nope.png')).status, 404);
   assert.equal((await call(env, '/api/nope')).status, 404);
 });
 
-test('共有用の見出しは、収録しているすべての部活で作れる', () => {
+test('共有用の見出しは、収録しているすべての部活で作れる', async () => {
+  const env = makeEnv();
   for (const club of data.CLUBS) {
-    const tags = ogTags('https://x.example', club.id);
+    const token = packShare(club.id, '10210011');
+    const tags = await (await call(env, '/r/' + token)).text();
     assert.ok(tags.includes(`${club.name}と当てられました`));
-    assert.ok(tags.includes(`/og/${club.id}.png`));
+    assert.ok(tags.includes(`/card/${token}.png`));
   }
 });

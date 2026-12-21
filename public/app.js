@@ -6,12 +6,13 @@
 
 import * as data from './data.js';
 import { buildModel, mulberry32, Game, YES, NO, UNK } from './engine.js';
-import { makeFinder } from './names.js';
-import { packShare, readShare } from './share.js';
+import { activityKey, makeFinder, proposalName } from './names.js';
+import { packShare } from './share.js';
+import { sendLink, shareUrl, xPostUrl } from './sharing.js';
+import { initAnalytics, trackStart, trackGuess, trackVerdict, trackShare, trackCommunity } from './analytics.js';
 
-const { CLUBS, QUESTIONS, DATA_VERSION } = data;
-const findClubs = makeFinder(CLUBS, data.NEAR);
-const SHARE_SLUGS = [...CLUBS.map((c) => c.id), 'miss']; // 共有リンクが指せる結果
+const { QUESTIONS, DATA_VERSION } = data;
+const TITLE = '中学の部活、当てます';
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 // 記録の送信と集計の読みこみをするか。1ファイル版 (data-api="off") と、ファイルを直接開いたときはしない
@@ -22,7 +23,6 @@ const rng = params.has('seed') ? mulberry32(Number(params.get('seed'))) : Math.r
 const decoRng = params.has('seed') ? mulberry32(Number(params.get('seed')) + 101) : Math.random;
 
 const MARK = { [YES]: 'yes', [NO]: 'no', [UNK]: 'unk' };
-const MARK_CHAR = { [YES]: '○', [NO]: '×', [UNK]: '△' };
 const MARK_LABEL = { [YES]: 'はい', [NO]: 'いいえ', [UNK]: 'わからない' };
 // 共有リンクの符号にする、答えの並びの字 (share.js の MARKS)
 const MARK_CODE = { [YES]: '1', [NO]: '0', [UNK]: '2' };
@@ -31,6 +31,7 @@ const CODE_MARK = { 1: 'yes', 0: 'no', 2: 'unk' };
 // 集計を出すのに必要な件数。少ない件数の割合は、当てにならないので出さない。
 const MIN_PLAYS_OVERALL = 50;
 const MIN_PLAYS_CLUB = 30;
+const MODEL_TTL = 5 * 60_000; // /api/model のキャッシュ期間
 
 // 動きの緩急。出てくるものはすっと出て止まり、去るものは加速して消え、ペンは手の速さで動く。
 const EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
@@ -61,6 +62,8 @@ const el = {
   guessText: $('guess-text'),
   stamp: $('stamp'),
   teach: $('teach'),
+  thread: $('thread'),
+  propose: $('propose'),
   chips: $('chips'),
   other: $('other'),
   otherInput: $('other-input'),
@@ -77,7 +80,8 @@ const el = {
   share: $('share'),
 };
 
-let learned = null; // みんなの回答の集計 (届いたら次の回から使う)
+let learned = null;
+let refreshAt = 0;
 let model = buildModel(data);
 let game = null;
 let playId = '';
@@ -97,6 +101,11 @@ function setBusy(v) {
 
 function setScreen(name) {
   el.sheet.dataset.screen = name;
+}
+
+// 表紙は共有元の結果を含む配信時のタイトルのまま。遊び始めたら自分の進行に合わせる。
+function setTitle(label) {
+  document.title = `${label} | ${TITLE}`;
 }
 
 function toTop() {
@@ -239,6 +248,8 @@ function tick(ms = 6) {
 // ---- 質問 ----
 
 async function startGame() {
+  trackStart(Boolean(game));
+  loadLearned();
   // 結果のひとことにだけ必要な文字は、質問に答えている間に読む。
   if (!game) document.fonts.load('20px "Zen Kurenaido"', '。').catch(() => {});
   game = new Game(model, rng, game?.answers.map((a) => a.q));
@@ -247,6 +258,10 @@ async function startGame() {
 
   el.cells.replaceChildren();
   el.wrong.replaceChildren();
+  el.finish.querySelector('.manual-copy')?.remove();
+  el.thread.hidden = true;
+  el.thread.replaceChildren();
+  el.memo.hidden = false;
   for (const node of [el.say, el.teach, el.report, el.finish, el.stamp]) node.hidden = true;
   unchoose();
   el.controls.classList.remove('two');
@@ -270,7 +285,9 @@ function renderQuestion() {
     tag.textContent = '追試';
     el.qno.append(tag);
   }
-  el.qno.append(`第${game.number}問`);
+  const questionLabel = `第${game.number}問`;
+  el.qno.append(questionLabel);
+  setTitle(game.phase === 2 ? `追試・${questionLabel}` : questionLabel);
   el.qtext.replaceChildren(
     ...q.q.split('|').map((seg) => {
       const span = document.createElement('span');
@@ -343,7 +360,7 @@ function renderWrong() {
   el.wrong.replaceChildren();
   for (const c of game.guesses) {
     const li = document.createElement('li');
-    li.textContent = CLUBS[c].name;
+    li.textContent = game.model.clubs[c].name;
     li.insertAdjacentHTML(
       'beforeend',
       '<svg class="pen on still" viewBox="0 0 200 20" preserveAspectRatio="none" aria-hidden="true"><path pathLength="1" d="M3 7C60 4 130 9 197 5M4 14C70 11 128 16 196 12"/></svg>',
@@ -374,7 +391,7 @@ async function demoteGuess() {
  * 言いだし → 間 → 名前を書く → 下線と結び → ○ × の順に出す。
  */
 async function showVerdict(fromGuess = false) {
-  const club = CLUBS[game.guess];
+  const club = game.model.clubs[game.guess];
   const retry = game.guesses.length > 0;
   if (fromGuess) {
     sink(el.controls);
@@ -389,18 +406,20 @@ async function showVerdict(fromGuess = false) {
   el.controls.classList.add('two');
   el.sayPre.textContent = retry ? 'では、' : 'あなたは中学のとき、';
   el.sayPost.textContent = retry ? 'でしょうか' : 'でしたね';
-  setGuess(club.name);
+  setGuess(club.name, club.name.length > 7 ? 'typed' : '');
   el.guessline.classList.remove('blank');
   el.guess.classList.add('unseen');
   el.sayPost.classList.add('unseen');
   el.sayPre.classList.remove('unseen');
   setScreen('verdict');
+  setTitle(retry ? '追試の判定' : '判定');
   toTop();
   if (fromGuess) rise(el.sayPre, { y: 6 });
   else rise(el.say, { y: 8 });
 
   await wait(retry ? 320 : 560); // 間
   el.guess.classList.remove('unseen');
+  trackGuess(retry);
   await write(el.guessText);
   draw(el.guess.querySelector('.underline'));
   el.sayPost.classList.remove('unseen');
@@ -415,6 +434,7 @@ async function confirm(button, ok) {
   choose(button);
   tick();
   game.confirm(ok);
+  trackVerdict(game.hit, game.answers.length);
   if (ok) {
     await finishHit();
   } else {
@@ -483,24 +503,46 @@ function press(node, tilt) {
 function statsLine(club) {
   const own = club && learned?.clubs?.[club.id];
   const decided = learned ? learned.hit1 + learned.hit2 + learned.miss : 0;
-  if (own && own[0] >= MIN_PLAYS_CLUB) return `${club.name}の的中率${Math.round((own[1] / own[0]) * 100)}% (${number(own[0])}人)`;
-  if (decided >= MIN_PLAYS_OVERALL) return `みんなの的中率${Math.round(((learned.hit1 + learned.hit2) / decided) * 100)}% (${number(decided)}人)`;
+  if (own && own[0] >= MIN_PLAYS_CLUB) return `${club.name}の的中率${Math.round((own[1] / own[0]) * 100)}% (${number(own[0])}回)`;
+  if (decided >= MIN_PLAYS_OVERALL) return `みんなの的中率${Math.round(((learned.hit1 + learned.hit2) / decided) * 100)}% (${number(decided)}回)`;
   return '';
 }
 
-function shareLink(text, slug) {
-  const url = new URL('https://x.com/intent/post');
-  url.searchParams.set('text', text);
-  // リンクは、結果と答えの並びをまとめた符号にする。共有画像と、開いた人の表紙に、その並びが出る
+function prepareShare(slug, answer = '') {
+  // X は編集できる下書き。端末共有とLINEの本文は手入力の文字を含まない定型文に限る。
   const marks = game.answers.map(({ a }) => MARK_CODE[a]).join('');
-  if (online) url.searchParams.set('url', `${location.origin}/r/${packShare(slug, marks) || slug}`);
-  url.searchParams.set('hashtags', '中学の部活当てます');
-  return url.href;
+  const path = `/r/${packShare(slug, marks)}`;
+  el.share.href = xPostUrl({
+    hit: game.hit,
+    guesses: game.guesses.map((c) => game.model.clubs[c].name),
+    count: marks.length,
+    answer,
+    link: online ? shareUrl(path, 'x') : '',
+  });
+  if (!online) return;
+
+  const club = game.model.clubs.find((c) => c.id === slug);
+  const message = {
+    path,
+    title: TITLE,
+    text: club
+      ? `中学の部活、${marks.length}問で${club.name}って当てられた。そっちは何問で当たる？`
+      : '中学の部活、追試でも当てられなかった。そっちは当たる？',
+  };
+  const native = typeof navigator.share === 'function';
+  $('native').hidden = !native;
+  $('line').hidden = native;
+  const line = new URL('https://social-plugins.line.me/lineit/share');
+  line.searchParams.set('url', shareUrl(path, 'line'));
+  line.searchParams.set('text', message.text);
+  $('line').href = line.href;
+  $('copy').hidden = false;
+  $('native').onclick = () => sendLink($('native'), message, true);
+  $('copy').onclick = () => sendLink($('copy'), message, false);
 }
 
-/** 結果の下に出す、回答の一覧 (決め手、または読み違い)。印は showReport() が順に書く。 */
-function renderReasons(label, list) {
-  el.clinchLabel.textContent = label;
+/** 2回外れた場合だけ、読み違えた回答を出す。 */
+function renderMisreads(list) {
   el.clinch.replaceChildren(
     ...list.map(({ q, a }) => {
       const li = document.createElement('li');
@@ -518,7 +560,7 @@ async function showReport(club) {
   const line = statsLine(club);
   el.stats.textContent = line;
   el.stats.hidden = !line;
-  el.report.hidden = false;
+  el.report.hidden = el.clinchBox.hidden && el.memo.hidden;
 
   let at = 0;
   if (!el.clinchBox.hidden) {
@@ -540,20 +582,51 @@ async function showReport(club) {
 }
 
 async function finishHit() {
-  const club = CLUBS[game.guesses.at(-1)];
-  const n = game.answers.length;
-  const list = game.clinchers();
-  renderReasons('決め手', list);
-  setPhrases(el.memo, club.memo);
-  const head = game.hit === 2 ? '中学の部活、追試で当てられた。' : `中学の部活、${n}問で当てられた。`;
-  const why = list.length ? `\n決め手は「${QUESTIONS[list[0].q].k}」に${MARK_CHAR[list[0].a]}` : '';
-  el.share.href = shareLink(`${head}\n\n${club.name}${why}\n`, club.id);
-  send({ truth: club.id });
+  const club = game.model.clubs[game.guesses.at(-1)];
+  setTitle(game.hit === 2 ? `${club.name}、追試で的中` : `${club.name}、${game.answers.length}問で的中`);
+  el.clinchBox.hidden = true;
+  el.memo.hidden = online;
+  setPhrases(el.memo, online ? '' : club.memo);
+  prepareShare(club.id);
+  const saved = send({ truth: club.id });
+  if (online) showThread(club.name, playId, saved);
 
   await wait(150); // ○ を書くのを見せる
   sink(el.controls);
   await stampDown('的', '中');
   await showReport(club);
+}
+
+// 投稿用のコードとスタイルは当たった回にだけ読み込む。記録や読み込みの遅れで共有を待たせない。
+async function showThread(name, pid, saved) {
+  const root = el.thread;
+  root.hidden = false;
+  if (!document.getElementById('thread-css')) {
+    const link = document.createElement('link');
+    link.id = 'thread-css';
+    link.rel = 'stylesheet';
+    link.href = '/aruaru/style.css';
+    document.head.append(link);
+  }
+  try {
+    const [{ mount }, recorded] = await Promise.all([import('/aruaru/thread.js'), saved]);
+    if (pid !== playId) return;
+    if (!recorded) throw new Error('save');
+    mount(root, { pid, title: name + 'あるある', sendLink, track: trackCommunity });
+  } catch {
+    if (pid !== playId) return;
+    root.textContent = 'あるあるを読み込めませんでした';
+  }
+}
+
+let dictionary;
+let find;
+function updateProposal() {
+  const checkbox = el.propose;
+  const name = proposalName(el.otherInput.value);
+  checkbox.checked = false;
+  checkbox.parentElement.hidden = !online || !name || !dictionary || dictionary.has(activityKey(name)) || !!find(name, true)
+    || game.answers.filter(({ a }) => a !== UNK).length < 5;
 }
 
 /** 2回外れた。外れた予想を並べ、不覚の判子を押して、正解を選んでもらう。 */
@@ -562,14 +635,24 @@ async function showTeach() {
   await demoteGuess();
   unchoose();
   el.sayPre.textContent = '正解は';
+  setTitle('正解の部活は？');
   el.sayPost.textContent = '';
   el.guessline.classList.add('blank');
   el.sayPre.classList.remove('unseen');
   rise(el.sayPre, { y: 6 });
 
   // 近そうな部活だけを札にする。ほかの部活は、名前を打ってもらう
-  el.chips.replaceChildren(...game.shortlist().map((c) => chipFor(CLUBS[c])));
+  el.chips.replaceChildren(...game.shortlist().map((c) => chipFor(game.model.clubs[c])));
   el.otherInput.value = '';
+  find = makeFinder(game.model.clubs, data.NEAR);
+  updateProposal();
+  if (online && !dictionary) {
+    // 正解を尋ねるときだけ照合用の表を取得する。入力途中の文字はサーバーに送らない。
+    fetch('/activities.json').then((r) => r.json()).then((keys) => {
+      dictionary = new Set(keys);
+      updateProposal();
+    }).catch(() => {});
+  }
   send({ truth: null }); // 正解を教えてもらえなくても、外れたことは記録する
 
   await wait(200);
@@ -595,26 +678,32 @@ function chipFor(club) {
 async function finishMiss(truth, other = '', source = null) {
   if (busy) return;
   setBusy(true);
-  const club = CLUBS.find((c) => c.id === truth);
-  const guessed = game.guesses.map((c) => CLUBS[c].name).join('と');
+  const club = game.model.clubs.find((c) => c.id === truth);
+  const pid = playId;
   const from = source && textBox(source);
   let answer = '';
   el.clinchBox.hidden = true;
+  setPhrases(el.memo, '次は当てます');
   if (club) {
     answer = other || club.name;
-    setGuess(answer, other ? 'truth typed' : 'truth');
-    setPhrases(el.memo, other ? `${club.name}の仲間として、覚えておきます` : `${club.name}でしたか。覚えておきます`);
+    setGuess(answer, other || club.name.length > 7 ? 'truth typed' : 'truth');
     // その部活にしては意外と見ていた回答を、読み違いとして見せる
-    renderReasons('読み違い', game.misreads(CLUBS.indexOf(club)));
+    renderMisreads(game.misreads(game.model.clubs.indexOf(club)));
   } else if (truth === 'other') {
     answer = other;
     setGuess(answer, 'truth typed');
-    setPhrases(el.memo, '知らない部活でした。覚えておきます');
-  } else {
-    setPhrases(el.memo, '次は当てます');
   }
-  el.share.href = shareLink(`中学の部活、当てられなかった。\n\n予想は${guessed}${answer ? `\n正解は${answer}` : ''}\n`, 'miss');
-  if (truth) send({ truth, other });
+  setTitle(answer ? '追試もはずれ' : `${game.answers.length}問、逃げ切った`);
+  prepareShare('miss', answer);
+  // 共有や再挑戦を待たせず、保存できた回にだけ返事をする。
+  if (truth && online) {
+    send({ truth, other, propose: truth === 'other' && el.propose.checked }).then((saved) => {
+      if (pid !== playId) return;
+      if (!saved) setPhrases(el.memo, '記録できませんでした');
+      else if (!club) setPhrases(el.memo, '知らない部活でした。覚えておきます');
+      else setPhrases(el.memo, other ? '覚えておきます。次は当てます' : `${club.name}でしたか。覚えておきます`);
+    });
+  }
 
   if (answer) {
     // 選んだ札の文字が、空欄へ移っていく
@@ -637,52 +726,60 @@ async function finishMiss(truth, other = '', source = null) {
 
 // ---- 記録 ----
 
-function send({ truth, other = '' }) {
+function send({ truth, other = '', propose = false }) {
   if (!online) return;
   const body = JSON.stringify({
     pid: playId,
     v: DATA_VERSION,
     answers: game.answers.map(({ q, a }) => [QUESTIONS[q].id, a]),
-    guesses: game.guesses.map((c) => CLUBS[c].id),
+    guesses: game.guesses.map((c) => game.model.clubs[c].id),
     hit: game.hit,
     truth,
     other,
+    ...(propose && { propose }),
   });
   // 記録できなくても遊びは止めない
-  fetch('/api/plays', { method: 'POST', headers: { 'content-type': 'application/json' }, body, keepalive: true }).catch(() => {});
+  return fetch('/api/plays', { method: 'POST', headers: { 'content-type': 'application/json' }, body, keepalive: true, signal: AbortSignal.timeout(8000) })
+    .then((r) => r.ok).catch(() => false);
 }
 
 async function loadLearned() {
-  if (!online) return;
+  if (!online || Date.now() < refreshAt) return;
+  refreshAt = Date.now() + MODEL_TTL;
   try {
     const res = await fetch('/api/model', { signal: AbortSignal.timeout(4000) });
-    if (!res.ok) return;
-    learned = await res.json();
-    model = buildModel(data, learned);
+    if (!res.ok) throw new Error('model');
+    const next = await res.json();
+    if (!next?.clubs || !next.cells || ![next.hit1, next.hit2, next.miss].every(Number.isSafeInteger)) throw new Error('invalid model');
+    model = buildModel(data, next);
+    learned = next;
+    // 最初のタップは集計を待たせない。1問目に答えるまでは、表示中の質問を残して集計だけ反映できる。
+    if (game?.state === 'ask' && !game.answers.length) game.model = model;
     const decided = learned.hit1 + learned.hit2 + learned.miss;
+    $('crowd').hidden = decided < MIN_PLAYS_OVERALL;
     if (decided >= MIN_PLAYS_OVERALL) {
       const rate = Math.round(((learned.hit1 + learned.hit2) / decided) * 100);
-      $('crowd').textContent = `これまでに${number(decided)}人が挑戦、的中率${rate}%`;
-      $('crowd').hidden = false;
+      $('crowd').textContent = `みんなで${number(decided)}回挑戦、的中率${rate}%`;
     }
   } catch {
-    // 集計が取れなければ、手で置いた割合のまま動く
+    // 前回の集計で遊び続け、次に始めるときにもう一度取りに行く。
+    refreshAt = 0;
   }
 }
 
 // ---- はじめ ----
 
-/**
- * 表紙の解答欄に、だれかの答案のように ○ × △ を書きこんでいき、最後に見本の判子を押す。
- * 共有されたリンクに答えの並び (marks) が付いていれば、貼った人の並びを書く。無ければ、毎回ちがう並びを作る。
- */
-function fillSample(marks) {
-  const cells = [...$('sample').children];
-  const stamp = $('sample-stamp');
-  // 追試まで進んだ人の並びは15問をこえるので、段を足す
-  while (marks && cells.length < marks.length) {
-    for (let i = 0; i < 5; i++) cells.push($('sample').appendChild(document.createElement('li')));
+// 共有時は実際に答えた分だけ印を置く。
+function fillCover(marks) {
+  const grid = $('sample');
+  if (marks) {
+    const columns = marks.length > 20 ? 6 : 5;
+    grid.classList.toggle('long', columns === 6);
+    const count = Math.ceil(marks.length / columns) * columns;
+    grid.replaceChildren(...Array.from({ length: count }, () => document.createElement('li')));
+    grid.parentElement.classList.add('shared');
   }
+  const cells = [...grid.children];
   const unsure = Math.floor(decoRng() * cells.length);
   const kinds = marks ? [...marks].map((code) => CODE_MARK[code]) : cells.map((_, i) => (i === unsure ? 'unk' : decoRng() < 0.55 ? 'yes' : 'no'));
   const step = 80;
@@ -692,34 +789,16 @@ function fillSample(marks) {
     // 1つずつ、手で書く速さで。速さをそろえすぎないよう、少しだけゆらす
     if (!still) draw(cell.firstElementChild, 320 + i * step + Math.floor(decoRng() * 40));
   }
-  if (still) return void stamp.removeAttribute('hidden');
-  setTimeout(() => {
-    stamp.removeAttribute('hidden');
-    press(stamp, -7);
-  }, 320 + kinds.length * step + 360);
 }
 
 function init() {
   if (still) document.documentElement.classList.add('still');
-  // 1ファイル版、時差、日付をまたいだキャッシュでは端末の今日を使う。
-  const now = new Date();
-  const localDay = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-  if ($('date').dateTime !== localDay) {
-    $('date').textContent = new Intl.DateTimeFormat('ja-JP-u-ca-japanese', { era: 'long', year: 'numeric', month: 'long', day: 'numeric' }).format(now);
-  }
-  $('date').dateTime = localDay;
   el.exam.tabIndex = -1;
 
-  // 共有されたリンクから来たとき、貼った人の結果をひとこと添える
-  const [, sharedKey = ''] = location.pathname.match(/^\/r\/([0-9A-Za-z]+)\/?$/) ?? [];
-  const shared = readShare(sharedKey, SHARE_SLUGS);
-  if (shared) {
-    const sharedClub = CLUBS.find((c) => c.id === shared.slug);
-    setPhrases($('from'), sharedClub ? `リンクを貼った人は、${sharedClub.name}でした` : 'リンクを貼った人には、勝てませんでした');
-    $('from').hidden = false;
-  }
-
-  fillSample(shared?.marks);
+  const marks = $('from').dataset.marks;
+  fillCover(marks);
+  const fromPost = location.pathname === '/' && location.hash === '#play';
+  if (online) initAnalytics(marks ? 'shared' : fromPost ? 'aruaru' : location.pathname === '/' ? 'home' : null);
 
   const start = () => {
     if (busy) return;
@@ -728,6 +807,8 @@ function init() {
   };
   $('start').addEventListener('click', start);
   $('again').addEventListener('click', start);
+  el.share.addEventListener('click', () => trackShare('x'));
+  $('line').addEventListener('click', () => trackShare('line'));
   // ○ × △ は、質問への答えにも、判定が当たっているかの答えにも使う
   el.controls.addEventListener('click', (e) => {
     const b = e.target.closest('.ans');
@@ -742,20 +823,33 @@ function init() {
     if (!b) return;
     finishMiss(b.dataset.truth, '', b);
   });
+  el.otherInput.addEventListener('input', updateProposal);
   el.other.addEventListener('submit', (e) => {
     e.preventDefault();
     const text = [...el.otherInput.value.trim()].slice(0, data.OTHER_MAX).join('');
     if (!text) return void el.otherInput.focus();
     // 近い部活がいくつかある名前 (物理部など) は、回答にいちばん合う部活として受けとる。
     // すでに外した部活の名前を打たれたときは、打たれた字のまま受けとる
-    const found = findClubs(text);
+    const found = el.propose.checked ? null : find(text);
     const club = found ? game.candidates().find((c) => found.ids.includes(c)) : undefined;
     if (club === undefined) finishMiss('other', text, el.otherInput);
-    else finishMiss(CLUBS[club].id, found.same ? '' : text, el.otherInput);
+    else {
+      // 例として「ローラーホッケー部」を「ホッケー部」に省略すると、次の集計で区別できない。
+      const keepName = !found.same || dictionary?.has(activityKey(text));
+      finishMiss(game.model.clubs[club].id, keepName ? text : '', el.otherInput);
+    }
   });
   el.skip.addEventListener('click', () => finishMiss(null));
-  $('about-open').addEventListener('click', () => $('about').showModal());
-  $('about').addEventListener('click', (e) => {
+  const about = $('about');
+  $('about-open').addEventListener('click', () => {
+    about.querySelector('details')?.removeAttribute('open');
+    about.showModal();
+  });
+  $('about-start').addEventListener('click', () => {
+    about.close();
+    start();
+  });
+  about.addEventListener('click', (e) => {
     if (e.target === e.currentTarget) e.currentTarget.close(); // 枠の外を押したら閉じる
   });
   // iOS は、タッチの受け手が無いと :active (押したときの沈み) が付かない
@@ -763,6 +857,11 @@ function init() {
 
   setBusy(false);
   loadLearned();
+  if (online && fromPost) {
+    // 共有されたあるあるから遊ぶときは、表紙を飛ばして始める。
+    history.replaceState(null, '', location.pathname + location.search);
+    start();
+  }
 }
 
 init();

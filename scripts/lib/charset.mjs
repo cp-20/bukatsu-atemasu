@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { CLUBS, QUESTIONS, plain } from '../../public/data.js';
+import { shareNote } from '../../public/share.js';
 
 /** コメントは画面に出ないので除く。 */
 export function strip(text) {
@@ -11,7 +12,7 @@ export function strip(text) {
     .replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
 }
 
-export function usedChars(root = '.') {
+export function usedChars(root = '.', single = false) {
   const html = strip(readFileSync(`${root}/public/index.html`, 'utf8'));
   const app = strip(readFileSync(`${root}/public/app.js`, 'utf8')).split('\n');
   const text = (pattern) => [...html.matchAll(pattern)].map((m) => m[1].replace(/<[^>]+>/g, '')).join('');
@@ -19,10 +20,11 @@ export function usedChars(root = '.') {
   const lines = (pattern) => app.filter((line) => pattern.test(line)).join('').replace(/[\x00-\x7f]/g, '');
   const names = CLUBS.map((c) => c.name).join('');
   const questions = QUESTIONS.map((q) => plain(q.q) + q.k).join('');
-  const memos = CLUBS.map((c) => c.memo).join('');
+  // オンラインでは、部ごとのひとことの代わりに「あるある」を別の書体で表示する。
+  const memos = single ? CLUBS.map((c) => c.memo).join('') : '';
   const cover = text(/<span class="on-start">([^<]+)<\/span>/g)
-    + text(/<h1[^>]*>(.*?)<\/h1>/g) + text(/id="start"[^>]*>(.*?)<\/button>/g) + text(/<text class="sample-word"[^>]*>([^<]+)<\/text>/g);
-  const note = lines(/setPhrases\(\$\('from'\)/);
+    + text(/<h1[^>]*>(.*?)<\/h1>/g) + text(/id="start"[^>]*>(.*?)<\/button>/g) + '私のも当てて';
+  const note = shareNote('部', 1234567890) + shareNote('', 1);
   const buttons = text(/<(?:button|a) class="btn[^"]*"[^>]*>([^<]+)</g) + text(/<span class="ans-name">([^<]+)<\/span>/g)
     + text(/<h2 class="about-title"[^>]*>(.*?)<\/h2>/g);
   const print = questions + names + buttons + lines(/(?:el\.sayPre|el\.sayPost)\.textContent|stampDown\(/);

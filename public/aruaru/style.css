@@ -1,0 +1,213 @@
+/* 投稿は結果の続きに、同じ紙面のまま置く。 */
+.entries {
+  font-family: var(--ui);
+  color: var(--ink);
+}
+
+.entries-head,
+.post-actions,
+.post-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.entries-head {
+  justify-content: space-between;
+  min-height: 52px;
+}
+
+.entries-head:not([hidden]) + .posts:not(:empty) {
+  border-top: 1px solid var(--rule-2);
+}
+
+.entries h2 {
+  margin: 0;
+  font-family: var(--print-text);
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 28px;
+  overflow-wrap: anywhere;
+}
+
+.entries button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-2);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.entries button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.entries .write,
+.entries .more,
+.entries .retry {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.entries article {
+  padding: 16px 0 4px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.posts p, .post-page #thread > p {
+  margin: 0;
+  line-height: 28px;
+  font-size: 16px;
+  overflow-wrap: anywhere;
+}
+
+.entries .like {
+  justify-content: flex-start;
+  gap: 4px;
+  margin-right: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.like svg {
+  stroke: currentColor;
+  fill: none;
+  stroke-linejoin: round;
+  stroke-width: 1.6;
+}
+
+.entries .like[aria-pressed="true"] {
+  color: var(--red);
+}
+
+.like[aria-pressed="true"] svg {
+  fill: currentColor;
+}
+
+.post-actions .manual-copy {
+  flex: 1 0 100%;
+}
+
+.entries .status {
+  margin: 16px 0 0;
+  color: var(--ink-2);
+  font-size: 14px;
+  line-height: 24px;
+}
+
+.entries .status:empty {
+  display: none;
+}
+
+.posts:not(:empty) ~ form,
+.status:not(:empty) ~ form {
+  margin-top: 12px;
+}
+
+.entries form {
+  border: 1px solid var(--rule-2);
+  border-radius: 8px;
+  background: var(--paper-up);
+}
+
+.entries form:focus-within {
+  border-color: var(--ink);
+}
+
+.entries textarea {
+  display: block;
+  width: 100%;
+  field-sizing: content;
+  resize: none;
+  min-height: 72px;
+  padding: 12px;
+  border: 0;
+  border-radius: 8px;
+  font: 400 16px/24px var(--ui);
+  color: var(--ink);
+  background: transparent;
+}
+
+.entries textarea:focus-visible {
+  outline: none;
+}
+
+.entries form:has(textarea:focus-visible) {
+  outline: 1px solid var(--ink);
+}
+
+.post-controls {
+  gap: 8px;
+  padding: 0 8px 8px 12px;
+  justify-content: space-between;
+  color: var(--ink-2);
+}
+
+.post-controls small {
+  flex: 1;
+  text-wrap: balance;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.post-controls button {
+  padding: 0 12px;
+  border: 1px solid var(--rule-2);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.entries textarea:valid + .post-controls button {
+  background: var(--ink);
+  color: var(--paper-up);
+}
+
+@media (max-height: 679px) {
+  .entries-head {
+    min-height: 44px;
+  }
+
+  .entries textarea {
+    min-height: 64px;
+    padding-block: 8px;
+  }
+}
+
+.post-page {
+  min-height: 100dvh;
+  max-width: 480px;
+  margin: auto;
+  padding: 12px 24px 32px;
+  background: var(--paper);
+}
+
+.post-page h1 {
+  margin: 0 0 24px;
+  padding-top: 40px;
+  border-top: 4px double var(--ink);
+  font: 600 32px/1.5 var(--print-text);
+  overflow-wrap: anywhere;
+}
+
+.post-page .home {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--ink-2);
+  font: 600 14px var(--print);
+  text-decoration: none;
+}
+
+.post-page .btn {
+  margin-top: 56px;
+}

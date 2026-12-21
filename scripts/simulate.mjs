@@ -1,14 +1,67 @@
-// 使い方: node scripts/simulate.mjs [人数] [--all] / --order [人数] / --talk 部活id [回数] [--again] [--full]
+// 使い方: node scripts/simulate.mjs [人数] [--all] / --order [人数] / --learn / --talk 部活id [回数] [--again] [--full]
+// 学校・役割を決めた仮想回答の再生は --profiles [繰り返し回数] [--development | --roles | --explicit] [--questions=241] [--learn] [--all]
 // 表どおりに答える人と、学校ごとの事情でずれた答えをする人の両方で、的中率と質問数を出す。
+import { readFileSync } from 'node:fs';
 import * as data from '../public/data.js';
-import { buildModel, mulberry32, YES, NO } from '../public/engine.js';
-import { simulate, playOnce, orderStats } from './lib/sim.mjs';
+import { buildModel, clinchers, mulberry32, LIMITS, YES, NO } from '../public/engine.js';
+import { simulate, simulateLearning, playOnce, orderStats } from './lib/sim.mjs';
+import { parseProfiles, profileTally, simulateProfiles } from './lib/profiles.mjs';
 
 const args = process.argv.slice(2);
 const n = Number(args.find((a) => /^\d+$/.test(a)) ?? 400);
-const model = buildModel(data);
 const pct = (v) => `${(v * 100).toFixed(2).padStart(6)}%`;
 
+if (args.includes('--profiles')) {
+  const groups = { development: '調整', roles: '担当別の調整', explicit: '全問回答の評価', evaluation: '評価' };
+  const selected = Object.keys(groups).filter((name) => args.includes('--' + name));
+  if (selected.length > 1) throw new Error('仮想回答者のグループは1つだけ指定してください');
+  const file = selected[0] ?? 'evaluation';
+  const learn = args.includes('--learn');
+  if (file === 'development' && learn) throw new Error('学習した人を評価に含めないよう、--development と --learn は別々に指定してください');
+  const load = (name) => parseProfiles(readFileSync(new URL(`./fixtures/${name}.txt`, import.meta.url), 'utf8'), data);
+  const people = load(file);
+  // 質問の追加による違いだけを比べる。部活の候補、出題上限、回答と乱数の種は変えない。
+  const size = Number(args.find((a) => a.startsWith('--questions='))?.slice('--questions='.length) ?? data.QUESTIONS.length);
+  const min = LIMITS.maxQ + LIMITS.extraQ;
+  if (!Number.isInteger(size) || size < min || size > data.QUESTIONS.length) {
+    throw new Error(`使う質問数は${min}〜${data.QUESTIONS.length}問です`);
+  }
+  const input = { CLUBS: data.CLUBS, QUESTIONS: data.QUESTIONS.slice(0, size) };
+  const repeats = Number(args.find((a) => /^\d+$/.test(a)) ?? 16);
+  const patterns = new Set(people.map((p) => input.QUESTIONS.map(({ id }) => p.answer(id)).join(',')));
+  const group = groups[file];
+  console.log(`${group}用の仮想回答者${people.length}人 (先頭${size}問への回答は${patterns.size}通り)。出題順を変えて1人${repeats}回ずつ試し、各人を同じ重みで集計`);
+  const report = (label, r) => {
+    console.log(`${label} / 初回 ${pct(r.hit1)} / 追試まで ${pct(r.hit12)} / 平均${r.asked.toFixed(2)}問`);
+    if (r.offered != null) console.log(`  2回外したうち正解を札から選べた割合 ${pct(r.offered)}`);
+  };
+  let r = simulateProfiles(buildModel(input), people, { repeats });
+  report('学習前', r);
+  if (learn) {
+    const tally = profileTally(input, load('development'));
+    r = simulateProfiles(buildModel(input, tally), people, { repeats });
+    report(`別の${tally.n}人が1回ずつ教えた後`, r);
+  }
+  if (args.includes('--all')) {
+    const names = new Map(data.CLUBS.map((c) => [c.id, c.name]));
+    for (const row of r.rows) {
+      console.log(`${names.get(row.club)} 初回 ${pct(row.hit1)} / 追試まで ${pct(row.hit12)} / 平均${row.asked.toFixed(1)}問 ${row.role}` +
+        (row.confusedWith ? ` (取り違えが最多の部 ${row.confusedWith})` : ''));
+    }
+  }
+  process.exit(0);
+}
+
+if (args.includes('--learn')) {
+  const n = 4000;
+  console.log(`学習に使わない仮想の回答者${n}人で比較 (約2割の質問に半数が△と答える設定)`);
+  for (const row of simulateLearning(data, { n })) {
+    console.log(`学習${row.trained}回 / 1回目の的中 ${pct(row.hit1)} / 追試まで ${pct(row.hit12)} / 平均${row.asked.toFixed(2)}問 (うち△${row.skipped.toFixed(2)}問)`);
+  }
+  process.exit(0);
+}
+
+const model = buildModel(data);
 if (args.includes('--order')) {
   const r = orderStats(model, Number(args.find((a) => /^\d+$/.test(a)) ?? 3000));
   const top = (list, count) => list.slice(0, count).map((x) => `${x.label} ${pct(x.rate)}`).join(' / ');
@@ -43,7 +96,10 @@ if (talk >= 0) {
       if (g.guesses.length === 2) marks.splice(g.phaseStart, 0, `判定「${data.CLUBS[g.guesses[0]].name}」×`);
       const verdict = g.guesses.map((c) => data.CLUBS[c].name).join(' → ');
       console.log(`[${data.CLUBS[truth].name}] ${marks.join(' / ')}  ⇒ ${verdict} (${g.hit ? '的中' : '外れ'})`);
-      if (g.hit) console.log(`   決め手: ${g.clinchers().map((c) => `${c.a === YES ? '○' : '×'}${data.QUESTIONS[c.q].k}`).join(' / ')}`);
+      if (g.hit) {
+        const reasons = clinchers(model, g.answers, g.guesses.at(-1), g.guesses.slice(0, -1));
+        console.log(`   決め手: ${reasons.map((c) => `${c.a === YES ? '○' : '×'}${data.QUESTIONS[c.q].k}`).join(' / ')}`);
+      }
     }
   }
   process.exit(0);

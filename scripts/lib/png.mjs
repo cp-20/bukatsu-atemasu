@@ -1,6 +1,5 @@
-// PNG の読み書き (8ビットの RGB / RGBA、インターレースなし)。共有画像を作るスクリプトと、そのテストが使う。
-import { inflateSync } from 'node:zlib';
-import { crc32 } from '../../src/card.js';
+// Worker が生成した共有画像をテストで検査する。
+import { crc32, inflateSync } from 'node:zlib';
 
 /** PNG を読み、フィルターを外した RGB の画素 (width × height × 3 バイト) を返す。検査値も確かめる。 */
 export function decode(file) {
@@ -60,30 +59,4 @@ function paeth(a, b, c) {
   const pb = Math.abs(p - b);
   const pc = Math.abs(p - c);
   return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-}
-
-/** RGB の画素に、行ごとのフィルターの印を付ける。行ごとに、いちばん小さくなりそうなフィルターを選ぶ。 */
-export function filterRows(pixels, width, height) {
-  const stride = width * 3;
-  const out = new Uint8Array((stride + 1) * height);
-  const tries = [0, 1, 2, 3, 4].map(() => new Uint8Array(stride));
-  for (let y = 0; y < height; y++) {
-    const sums = [0, 0, 0, 0, 0];
-    for (let x = 0; x < stride; x++) {
-      const value = pixels[y * stride + x];
-      const left = x >= 3 ? pixels[y * stride + x - 3] : 0;
-      const up = y ? pixels[(y - 1) * stride + x] : 0;
-      const corner = y && x >= 3 ? pixels[(y - 1) * stride + x - 3] : 0;
-      const predicted = [0, left, up, (left + up) >> 1, paeth(left, up, corner)];
-      for (let f = 0; f < 5; f++) {
-        const v = (value - predicted[f]) & 0xff;
-        tries[f][x] = v;
-        sums[f] += v < 128 ? v : 256 - v;
-      }
-    }
-    const best = sums.indexOf(Math.min(...sums));
-    out[y * (stride + 1)] = best;
-    out.set(tries[best], y * (stride + 1) + 1);
-  }
-  return out;
 }

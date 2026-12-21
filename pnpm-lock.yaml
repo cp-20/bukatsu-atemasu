@@ -165,7 +165,14 @@ settings:
 importers:
 
   .:
+    dependencies:
+      '@cf-wasm/resvg':
+        specifier: 0.5.1
+        version: 0.5.1
     devDependencies:
+      '@qwik.dev/partytown':
+        specifier: 1.0.6
+        version: 1.0.6
       esbuild:
         specifier: ^0.28.2
         version: 0.28.2
@@ -177,6 +184,9 @@ importers:
         version: 4.176.0(@types/node@26.6.12)
 
 packages:
+
+  '@cf-wasm/resvg@0.5.1':
+    resolution: {integrity: sha512-fF/WSJn0qvM4UpGZ348RmUsSN/VgjipvUIjj6rQ3Ldqauq6PuKS06AFT48fJTmJd2PkTq20aIjdd/A6X97pLfQ==}
 
   '@cloudflare/kv-asset-handler@0.5.1':
     resolution: {integrity: sha512-48OysfSW3MkQY1XjkhkpPkgrEkOvgfoyHzA2eyX5wpzFpijC02uWigv3hkNdJdT3C7ybW/U17yYHXeR68pLeww==}
@@ -577,6 +587,15 @@ packages:
   '@poppinss/exception@1.2.3':
     resolution: {integrity: sha512-dCED+QRChTVatE9ibtoaxc+WkdzOSjYTKi/+uacHWIsfodVfpsueo3+DKpgU5Px8qXjgmXkSvhXvSCz3fnP9lw==}
 
+  '@qwik.dev/partytown@1.0.6':
+    resolution: {integrity: sha512-+1vVN1nW9Chni9lZ/lz+9NOxROCf6vkAz32QvTE1gC//WNscpSl1kG177lJBvePNIgKuDAXQux0c95F3K8YXJg==}
+    engines: {node: '>=18.0.0'}
+    hasBin: true
+
+  '@resvg/resvg-wasm@2.6.2':
+    resolution: {integrity: sha512-FqALmHI8D4o6lk/LRWDnhw95z5eO+eAa6ORjVg09YRR7BkcM6oPHU9uyC0gtQG5vpFLvgpeU4+zEAz2H8APHNw==}
+    engines: {node: '>= 10'}
+
   '@sindresorhus/is@7.2.0':
     resolution: {integrity: sha512-P1Cz1dWaFfR4IR+U13mqqiGsLFf1KbayybWwdd2vfctdV6hDpUkgCY0nKOLLTMSoRd/jJNjtbqzf13K8DCCXQw==}
     engines: {node: '>=18'}
@@ -858,6 +877,10 @@ packages:
 
 snapshots:
 
+  '@cf-wasm/resvg@0.5.1':
+    dependencies:
+      '@resvg/resvg-wasm': 2.6.2
+
   '@cloudflare/kv-asset-handler@0.5.1': {}
 
   '@cloudflare/unenv-preset@2.16.2(unenv@2.0.0-rc.24)(workerd@1.20261216.1)':
@@ -1103,6 +1126,10 @@ snapshots:
       supports-color: 10.2.2
 
   '@poppinss/exception@1.2.3': {}
+
+  '@qwik.dev/partytown@1.0.6': {}
+
+  '@resvg/resvg-wasm@2.6.2': {}
 
   '@sindresorhus/is@7.2.0': {}
 

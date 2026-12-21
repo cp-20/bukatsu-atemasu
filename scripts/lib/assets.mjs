@@ -1,9 +1,12 @@
 // 配信用・計測用・1ファイル版で共通の組み立て。public/ の原稿は書きかえない。
 import { buildSync, transformSync } from 'esbuild';
+import { libDirPath } from '@qwik.dev/partytown/utils';
 import { cpSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CLUBS, NEAR, QUESTIONS, DATA_VERSION, OTHER_MAX } from '../../public/data.js';
+import { ORIGIN, ogTags, privacyHtml } from '../../src/metadata.js';
+import { activityKeys } from '../../src/learned.js';
 
 const source = fileURLToPath(new URL('../../public/', import.meta.url));
 const read = (name) => readFileSync(join(source, name), 'utf8');
@@ -35,29 +38,69 @@ html, body { background: none; }
   css = css.replace(/url\('\/fonts\/([a-z-]+\.woff2)\?v=[0-9a-f]+'\)/g, (url, name) => {
     if (!single && !name.endsWith('-cover.woff2')) return url;
     count++;
-    return `url('${dataUri('fonts/' + name, 'font/woff2')}')`;
+    const path = single && name === 'kurenaido.woff2' ? '../src/kurenaido-single.woff2' : 'fonts/' + name;
+    return `url('${dataUri(path, 'font/woff2')}')`;
   });
   if (count !== (single ? 4 : 1)) throw new Error(`埋めこむ書体の指定が${count}か所ある`);
   return transformSync(css, { loader: 'css', minifyWhitespace: true, charset: 'utf8', legalComments: 'none' }).code;
 }
 
-export function buildPage({ single = false, embed = 0 } = {}) {
-  // 部活の id と割合の検査、全質問の表の展開はここで済ませ、端末には計算済みの値を渡す。
-  // 質問が242問あると、低速端末の計測では表の展開だけで約45msかかる。
-  const data = JSON.stringify({ CLUBS, NEAR, QUESTIONS, DATA_VERSION, OTHER_MAX });
-  const app = swap(read('app.js'), "import * as data from './data.js';", `const data = ${data};`);
-  const bundle = buildSync({
-    stdin: { contents: app, resolveDir: source, sourcefile: 'app.js' }, bundle: true, format: 'esm', minify: true,
-    write: false, target: 'es2022', charset: 'utf8', legalComments: 'none',
+function bundle(script) {
+  return buildSync({
+    stdin: { contents: script, resolveDir: source, sourcefile: 'app.js' }, bundle: true, format: 'esm', minify: true,
+    write: false, target: 'es2022', charset: 'utf8', legalComments: 'none', external: ['/aruaru/thread.js'],
+  }).outputFiles[0].text;
+}
+
+// 部活名の照合や既定値の展開はビルド時に済ませる。
+// 約8割のセルに同じ2%が入る。残りの値と、その直前に2%が続く個数を別々の文字列にして圧縮を効かせる。
+// 0は空白 (文字コード32)。割合は最大の98%からの差にすると、3〜98%が1字ずつに収まる。
+export function gameData(single) {
+  const clubs = single ? CLUBS : CLUBS.map(({ memo, ...club }) => club);
+  let gaps = '', rates = '', gap = 0;
+  const questions = QUESTIONS.map(({ id, q, k, p, w, x, topic, direct, implies }) => {
+    for (const v of p) {
+      if (v === 0.02) {
+        gap++;
+      } else {
+        gaps += String.fromCharCode(32 + gap);
+        rates += String.fromCharCode(32 + 98 - Math.round(v * 100));
+        gap = 0;
+      }
+    }
+    return [id, q, k, w, x, topic, direct, implies];
   });
-  const js = bundle.outputFiles[0].text;
+  gaps += String.fromCharCode(32 + gap);
+  const data = JSON.stringify({ CLUBS: clubs, NEAR, DATA_VERSION, OTHER_MAX });
+  return `const data = ${data};
+    {
+      const gaps = ${JSON.stringify(gaps)}, rates = ${JSON.stringify(rates)};
+      let pos = 0, left = gaps.charCodeAt(0) - 32;
+      function nextRate() {
+        if (left > 0) { left--; return 0.02; }
+        const value = 98 - (rates.charCodeAt(pos++) - 32);
+        left = gaps.charCodeAt(pos) - 32;
+        return value / 100;
+      }
+      data.QUESTIONS = ${JSON.stringify(questions)}.map(([id, q, k, w, x, topic, direct, implies]) =>
+        ({ id, q, k, p: data.CLUBS.map(nextRate), w, x, topic, direct, implies }));
+    }`;
+}
+
+export function buildPage({ single = false, embed = 0 } = {}) {
+  const app = swap(read('app.js'), "import * as data from './data.js';", gameData(single));
+  const js = bundle(app);
   const css = styles(single, embed);
   let html = read('index.html').replace(/<link rel="preload" href="\/fonts\/[^"]+" as="font" type="font\/woff2" crossorigin>\n/g, '');
   html = swap(html, '<link rel="stylesheet" href="/style.css">', `<style>${css}</style>`);
-  if (!single) return { html, js };
+  html = swap(html, '<!--privacy-->', single ? '' : privacyHtml);
+  if (!single) {
+    html = html.replace(/<!--og-->[\s\S]*?<!--\/og-->/, `<!--og-->\n${ogTags(ORIGIN)}\n<!--/og-->`);
+    return { html, js };
+  }
 
   html = swap(html, '<html lang="ja">', '<html lang="ja" data-api="off">');
-  html = html.replace(/<!--og-->[\s\S]*?<!--\/og-->\n/, '');
+  html = html.replace(/<!--\/?og-->\n/g, '');
   html = swap(html, '<link rel="icon" href="/favicon.svg" type="image/svg+xml">', `<link rel="icon" href="${dataUri('favicon.svg', 'image/svg+xml')}" type="image/svg+xml">`);
   html = swap(html, '<link rel="apple-touch-icon" href="/apple-touch-icon.png">\n', '');
   html = swap(html, '<link rel="modulepreload" href="/app.js">\n', '');
@@ -75,5 +118,18 @@ export function writeSite(out) {
   cpSync(source, out, { recursive: true, filter: (path) => !/\.(?:html|js)$/.test(path) });
   writeFileSync(join(out, 'index.html'), html);
   writeFileSync(join(out, 'app.js'), js);
+  writeFileSync(join(out, 'activities.json'), JSON.stringify(activityKeys()));
+  const lib = join(out, '~partytown');
+  cpSync(libDirPath(), lib, { recursive: true, filter: (path) => !path.endsWith('/debug') });
+  cpSync(join(source, '../src/analytics-worker.js'), join(lib, 'analytics.js'));
+  writeFileSync(join(out, 'aruaru/app.js'), bundle("import './aruaru/app.js'"));
+  writeFileSync(join(out, 'aruaru/thread.js'), bundle("export { mount } from './aruaru/thread.js'"));
+  writeFileSync(join(out, 'robots.txt'), `User-agent: *\nAllow: /\n\nSitemap: ${ORIGIN}/sitemap.xml\n`);
+  const pages = ['/'].map((path) => `  <url><loc>${ORIGIN}${path}</loc></url>`);
+  writeFileSync(join(out, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${pages.join('\n')}
+</urlset>
+`);
   return html;
 }

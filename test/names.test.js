@@ -32,6 +32,11 @@ test('名前・読み・別の呼び名は、同じ部活として受けとる',
   const cases = {
     野球部: 'yakyu', やきゅう: 'yakyu', ブラバン: 'suisogaku', ブラスバンド部: 'suisogaku', ばすけ: 'basket', ﾊﾞｽｹｯﾄﾎﾞｰﾙ: 'basket',
     PC部: 'pc', パソコン: 'pc', 'E.S.S': 'eigo', 帰宅部: 'kitaku', テーブルテニス: 'takkyu', サッカー: 'soccer',
+    漕艇部: 'rowing', ボート部: 'rowing', 少林寺拳法部: 'shorinji', 水球部: 'waterpolo', 女子ラクロス部: 'lacrosse',
+    レスリング部: 'wrestling', フェンシング部: 'fencing', バトントワーリング部: 'baton', スケート部: 'skate',
+    数学部: 'math', クイズ研究会: 'quiz', 歴史研究部: 'history', 地学部: 'earth', 映画制作部: 'film',
+    ディベート部: 'debate', クラシックギター部: 'guitar', ハンドベル部: 'bell', 陶芸部: 'pottery',
+    手話部: 'sign', 図書部: 'library', 落語研究会: 'rakugo',
   };
   for (const [text, id] of Object.entries(cases)) assert.equal(same(text), id, text);
 });
@@ -65,9 +70,9 @@ test('収録していない名前でも、近い部活があれば候補にあ�
     '囲碁・将棋部': ['shogi', 'igo'],
     茶華道部: ['sado', 'kado'],
     フットサル部: ['soccer'],
-    ハンドベル部: ['kangen', 'suisogaku'],
+    リコーダー部: ['kangen', 'suisogaku'],
     マーチングバンド部: ['suisogaku'],
-    少林寺拳法部: ['karate', 'judo'],
+    合気道部: ['karate', 'judo'],
     科学技術部: ['kagaku', 'gijutsu'],
   };
   for (const [text, want] of Object.entries(cases)) {
@@ -79,7 +84,7 @@ test('収録していない名前でも、近い部活があれば候補にあ�
 });
 
 test('近い部活のない名前は、知らない部活のままにする', () => {
-  for (const text of ['馬術部', 'ボート部', '数学部', 'クイズ研究会', '歴史研究部', '生徒会', 'あ', '部', '', 'pcr', 'xyz']) {
+  for (const text of ['馬術部', 'ヨット部', 'そろばん部', '防災部', '生徒会', 'あ', '部', '', 'pcr', 'xyz']) {
     assert.equal(findClubs(text), null, text);
   }
 });

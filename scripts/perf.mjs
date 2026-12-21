@@ -1,6 +1,7 @@
 // 使い方: node scripts/perf.mjs [--runs 5] [--json]
 // 体感の速さを測る。遅い回線と遅い端末をまねて、はじめの表示・押してから次の質問が出るまで・動きのコマ落ちを数える。
 // 回線: 下り1.6Mbps、往復150ms (Lighthouse のモバイルと同じ)。端末: CPU を4分の1の速さにする。
+import { packShare } from '../public/share.js';
 import { parseArgs } from 'node:util';
 import { launch, PHONE } from './lib/browser.mjs';
 import { startApp } from './lib/app.mjs';
@@ -190,7 +191,7 @@ const samples = [];
 try {
   for (let i = 0; i < runs; i++) {
     samples.push({
-      load: { home: await load('/'), shared: await load('/r/takkyu') },
+      load: { home: await load('/'), shared: await load('/r/' + packShare('takkyu', '10210011')) },
       play: { fast: await play(1), slowPhone: await play(4) },
     });
     if (runs > 1) console.error(`${i + 1}/${runs}回目を計測しました`);

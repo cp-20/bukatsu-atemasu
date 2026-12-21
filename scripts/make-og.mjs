@@ -1,13 +1,8 @@
 // 使い方: node scripts/make-og.mjs
-// 共有したときに出る画像と、ホーム画面用のアイコンを作る。部活を足したとき、名前や色を変えたときに走らせ直す。
-//   public/og/<id>.png      … 答えの並びが付いていないリンクで出す画像
-//   public/og/<id>.top      … 答えの並びを書きこむ画像の、上の部分 (src/card.js が、下の帯をつなぐ)
-//   src/card-sprites.json   … 帯に置く ○ × △ の型
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { deflateRawSync, constants } from 'node:zlib';
-import { CLUBS } from '../public/data.js';
-import { CARD, packTop } from '../src/card.js';
-import { decode, filterRows } from './lib/png.mjs';
+// 表紙の画像、結果の判子、ホーム画面のアイコンを作る。
+import { mkdirSync, writeFileSync, copyFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { CARD } from '../src/metadata.js';
 import { serve, launch } from './lib/browser.mjs';
 
 mkdirSync('public/og', { recursive: true });
@@ -29,37 +24,22 @@ async function shoot(query, out, clip) {
   return page.screenshot({ path: out, type: 'png', clip });
 }
 
-/** 上の部分だけを、あとから帯をつなげる形で圧縮して書き出す。 */
-async function shootTop(query, out) {
-  const { width, height, pixels } = decode(await shoot({ ...query, band: '0' }));
-  if (width !== CARD.width || height !== CARD.height) throw new Error(`大きさが ${width}×${height}`);
-  // 帯に何か描いてあると、つないだときに切れて見える
-  for (let i = CARD.bandY * width * 3; i < pixels.length; i++) {
-    if (pixels[i] !== CARD.paper[i % 3]) throw new Error(`${out}: 帯 (${CARD.bandY}px より下) に、紙の色でない画素がある`);
-  }
-  const filtered = filterRows(pixels, width, CARD.bandY);
-  // full flush で終えると、圧縮の続きに別の流れをつなげる
-  writeFileSync(out, packTop(filtered, deflateRawSync(filtered, { level: 9, finishFlush: constants.Z_FULL_FLUSH })));
-}
-
 await shoot({ kind: 'default' }, 'public/og/default.png');
-await shoot({ kind: 'miss' }, 'public/og/miss.png');
-await shootTop({ kind: 'miss' }, 'public/og/miss.top');
-for (const club of CLUBS) {
-  await shoot({ kind: 'hit', name: club.name }, `public/og/${club.id}.png`);
-  await shootTop({ kind: 'hit', name: club.name }, `public/og/${club.id}.top`);
-}
 
-// 印の型。左から × ○ △ (答えの並びの 0・1・2 の順)。白で描いた絵の明るさを、濃さとして使う
-const size = 40;
-const sheet = decode(await shoot({ kind: 'sprites' }, undefined, { x: 0, y: 0, width: size * 3, height: size }));
-const sprites = { size };
-for (let k = 0; k < 3; k++) {
-  const mask = Buffer.alloc(size * size);
-  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) mask[y * size + x] = sheet.pixels[(y * sheet.width + k * size + x) * 3];
-  sprites[k] = mask.toString('base64');
+const stamps = {};
+for (const kind of ['hit', 'miss']) {
+  const stamp = await shoot({ kind }, undefined, { x: 880, y: 204, width: 268, height: 268 });
+  stamps[kind] = stamp.toString('base64');
 }
-writeFileSync('src/card-sprites.json', JSON.stringify(sprites) + '\n');
+writeFileSync('src/stamps.json', JSON.stringify(stamps) + '\n');
+
+// 部活名や投稿は公開後にも増えるので、見出しの定型文だけ文字を絞る。
+copyFileSync('.cache/fonts/ZenKurenaido-Regular.ttf', 'public/og/hand.ttf');
+execFileSync('python3', ['-I', '-m', 'fontTools.varLib.instancer', '.cache/fonts/NotoEmoji[wght].ttf',
+  'wght=400', '--no-recalc-timestamp', '-q', '-o', 'public/og/emoji.ttf']);
+execFileSync('python3', ['-I', '-m', 'fontTools.subset', '.cache/fonts/KleeOne-SemiBold.ttf',
+  '--text=中学の部活、当てますあなたはときでしたね追試まで逃げ切った。', '--name-IDs=0,1,2,3,4,5,6,13,14',
+  '--no-hinting', '--no-recalc-timestamp', '--output-file=public/og/print.ttf']);
 
 // ホーム画面用のアイコン。角は端末が丸めるので、紙の色を全面に敷く
 await page.setViewportSize({ width: 180, height: 180 });
@@ -68,4 +48,4 @@ await page.screenshot({ path: 'public/apple-touch-icon.png', type: 'png' });
 
 await browser.close();
 await site.close();
-console.log(`作りました: public/og/ に画像${CLUBS.length + 2}枚と上の部分${CLUBS.length + 1}個、src/card-sprites.json、public/apple-touch-icon.png`);
+console.log('共有画像と書体、判子、ホーム画面用のアイコンを作りました');

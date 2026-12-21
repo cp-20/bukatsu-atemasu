@@ -5,13 +5,13 @@
   "compatibility_date": "2026-11-01",
   "build": {
     "command": "node scripts/build.mjs",
-    "watch_dir": ["public", "scripts/lib/assets.mjs", "scripts/build.mjs"]
+    "watch_dir": ["public", "scripts/lib/assets.mjs", "src/analytics-worker.js", "scripts/build.mjs", "src/metadata.js"]
   },
   "assets": {
     "directory": "./dist/site",
     "binding": "ASSETS",
     // 画面の HTML は Worker を通し、共有用の見出しと画像の指定を入れる。ほかのファイルはそのまま配る
-    "run_worker_first": ["/", "/r/*", "/card/*", "/api/*"]
+    "run_worker_first": ["/", "/r/*", "/card/*", "/api/*", "/aruaru/*"]
   },
   // 公開先。cp20.dev のサブドメインに出す
   "routes": [{ "pattern": "bukatsu.cp20.dev", "custom_domain": true }],

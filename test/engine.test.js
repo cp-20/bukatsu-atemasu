@@ -14,6 +14,30 @@ test('事前確率と事後確率は合計1になる', () => {
   close(post.reduce((a, b) => a + b, 0), 1);
 });
 
+test('類似部活がないとき、未回答の珍しい経験を一律50%と予想しない', () => {
+  const learned = { additions: [{ id: 'u1', name: 'コーフボール部', near: [] }], clubs: { u1: [3, 0] }, cells: {} };
+  const next = buildModel(data, learned);
+  const ix = ques('racket') * next.C + next.C - 1;
+  const baseline = next.p[ix];
+  assert.ok(baseline > 0 && baseline < 0.3);
+  learned.cells.racket = { u1: [2, 0] };
+  assert.ok(buildModel(data, learned).p[ix] > baseline);
+});
+
+test('新しい部活の未回答の質問には、似た部活で実際に集まった回答も生かす', () => {
+  const tally = {
+    additions: [{ id: 'u1', name: 'ラージボール部', near: ['takkyu'] }],
+    clubs: { u1: [1, 0] }, cells: { window: { takkyu: [0, 120] } },
+  };
+  const next = buildModel(data, tally);
+  const offset = ques('window') * next.C;
+  const similar = next.p[offset + club('takkyu')];
+  assert.ok(similar < 0.2);
+  close(next.p[offset + next.C - 1], similar);
+  tally.cells.window.u1 = [1, 0];
+  close(buildModel(data, tally).p[offset + next.C - 1], (similar + 1) / 2);
+});
+
 test('答えに合う部活の確率が上がり、わからないは何も変えない', () => {
   const before = posterior(model, []);
   const after = posterior(model, [{ q: ques('racket'), a: YES }]);
@@ -48,6 +72,21 @@ test('聞いた質問と、同じ組の質問は候補から外れる', () => {
   assert.ok(!ids.includes('danshi'), '男女比はどちらか1問だけ');
   const unk = [{ q: ques('joshi'), a: UNK }];
   assert.ok(rankQuestions(model, posterior(model, unk), unk).some((r) => data.QUESTIONS[r.q].id === 'danshi'), 'わからないなら、もう一方は聞いてよい');
+});
+
+test('前の答えで決まったことは聞かず、まだ答えが分かれるときだけ掘り下げる', () => {
+  const canAsk = (id, a, next) => {
+    const answers = [{ q: ques(id), a }];
+    return rankQuestions(model, posterior(model, answers), answers).some(({ q }) => q === ques(next));
+  };
+  const details = data.QUESTIONS.filter((q) => q.implies);
+  assert.ok(details.length >= 15);
+  for (const { implies: general, id: detail } of details) {
+    assert.equal(canAsk(general, NO, detail), false, `${general}が×なら${detail}も×`);
+    assert.equal(canAsk(detail, YES, general), false, `${detail}が○なら${general}も○`);
+    assert.ok(canAsk(general, YES, detail) && canAsk(detail, NO, general), detail);
+    assert.ok(canAsk(general, UNK, detail) && canAsk(detail, UNK, general), detail);
+  }
 });
 
 test('質問の情報利得は、はい・いいえの事後分布から求めた値と一致する', () => {
@@ -110,7 +149,6 @@ test('外れたら追試をして、2回外れたら降参する', () => {
   g.confirm(false);
   assert.equal(g.state, 'giveup');
   assert.equal(g.hit, 0);
-  assert.deepEqual(g.clinchers(), []);
 });
 
 test('正解の候補は、まだ告げていない部活を、見込みの高い順に1回ずつ並べる', () => {
@@ -136,25 +174,24 @@ test('正解の候補は、まだ告げていない部活を、見込みの高�
   assert.deepEqual(short, order.slice(0, short.length));
   assert.ok(short.length >= 4 && short.length <= 8);
   assert.ok(short.length === 8 || mass(short) >= 0.9);
-  assert.equal(g.shortlist({ min: 1, max: 60, cover: 0 }).length, 1, '届いたら止める');
+  assert.equal(g.shortlist({ min: 1, max: model.C, cover: 0 }).length, 1, '届いたら止める');
   assert.equal(g.shortlist({ min: 1, max: 3, cover: 1 }).length, 3, '上限で止める');
-  assert.deepEqual(g.shortlist({ min: 60, max: 60 }), order, '候補より多くは出さない');
+  assert.deepEqual(g.shortlist({ min: model.C, max: model.C }), order, '候補より多くは出さない');
 });
 
-test('当たったら決め手が出る', () => {
+test('開発用のシミュレーションで予想に寄与した回答を調べられる', () => {
   const g = new Game(model, mulberry32(5));
   const truth = club('takkyu');
   while (g.state === 'ask') g.answer(data.QUESTIONS[g.question].p[truth] >= 0.5 ? YES : NO);
   assert.equal(g.guess, truth);
   g.confirm(true);
   assert.equal(g.hit, 1);
-  const list = g.clinchers();
+  const list = clinchers(model, g.answers, truth);
   assert.ok(list.length >= 1 && list.length <= 3);
   for (const c of list) {
     assert.ok(c.delta > 0);
     assert.ok(g.answers.some((x) => x.q === c.q && x.a === c.a));
   }
-  assert.deepEqual(clinchers(model, g.answers, truth).map((c) => c.q), list.map((c) => c.q));
 });
 
 test('決め手は最後の2部の区別に加え、ほかの部にない特徴も重く見る', () => {
@@ -255,8 +292,74 @@ test('集まった回答が多いほど、手で置いた割合より実測に�
   close(many.prior.reduce((a, b) => a + b, 0), 1);
 });
 
+test('十分に集まった○×は、学校ごとのばらつきをもう一度加えず実測に近づける', () => {
+  const learned = buildModel(data, { cells: { window: { takkyu: [8000, 2000], tennis: [0, 10000] } } });
+  const offset = ques('window') * learned.C;
+  close(learned.p[offset + club('takkyu')], 0.8, 0.001);
+  assert.ok(learned.p[offset + club('tennis')] >= 0.02, '少数派の答えを消しきらない');
+});
+
+test('△が多い質問ほど出しにくくする。△はその人の部活の手がかりにはしない', () => {
+  const q = ques('window');
+  const score = (m) => rankQuestions(m, posterior(m, []), []).find((item) => item.q === q).score;
+  const few = buildModel(data, { responses: { window: [0, 1] } });
+  const many = buildModel(data, { responses: { window: [20, 180] } });
+  assert.ok(score(few) < score(model) && score(few) > score(model) * 0.9);
+  assert.ok(score(many) < score(model) * 0.25);
+  assert.deepEqual(many.p, model.p);
+  assert.deepEqual(posterior(many, [{ q, a: UNK }]), posterior(model, []));
+  const allUnknown = Object.fromEntries(data.QUESTIONS.map(({ id }) => [id, [0, 100000]]));
+  const game = new Game(buildModel(data, { responses: allUnknown }), mulberry32(1));
+  while (game.state === 'ask') {
+    assert.ok(game.question >= 0);
+    game.answer(UNK);
+  }
+  assert.ok(game.answers.length >= LIMITS.minQ);
+});
+
+test('予想を何度も訂正されたら、その2部を見分ける質問を優先する。判定自体に過去の外れを足さない', () => {
+  const sample = {
+    CLUBS: [{ id: 'a', prior: 0.6 }, { id: 'b', prior: 0.2 }, { id: 'c', prior: 0.2 }],
+    QUESTIONS: [
+      { id: 'seec', p: [0.9, 0.9, 0.1], w: 1 },
+      { id: 'seeb', p: [0.9, 0.1, 0.9], w: 1 },
+    ],
+  };
+  const before = buildModel(sample);
+  const after = buildModel(sample, { mistakes: { a: { b: 50 } } });
+  const post = posterior(before, []);
+  const [first, second] = rankQuestions(before, post, []);
+  close(first.score, second.score);
+  const [best, next] = rankQuestions(after, post, []);
+  assert.equal(best.q, 1);
+  assert.ok(best.score > next.score + 0.01);
+  assert.deepEqual(posterior(after, [{ q: 1, a: YES }]), posterior(before, [{ q: 1, a: YES }]));
+  const excluded = posterior(before, [], [1]);
+  assert.deepEqual(rankQuestions(after, excluded, []), rankQuestions(before, excluded, []));
+});
+
+test('担当によって答えが分かれる体験は控えめに見積もり、集まった実測値はそのまま混ぜる', () => {
+  const fixture = {
+    CLUBS: [{ id: 'a', prior: 1 }, { id: 'b', prior: 1 }, { id: 'c', prior: 1 }],
+    QUESTIONS: [{ id: 'q', p: [0.02, 0.5, 0.98], w: 1 }],
+  };
+  const base = buildModel(fixture);
+  close(base.p[0], 0.02);
+  assert.ok(base.p[1] < 0.4 && base.p[1] > 0.3);
+  assert.ok(base.p[2] > 0.95 && base.p[2] < 0.98);
+  const learned = buildModel(fixture, { cells: { q: { b: [18, 6] } } });
+  close(learned.p[1], (base.p[1] + 0.75) / 2);
+  close(learned.p[0], base.p[0]);
+  close(learned.p[2], base.p[2]);
+});
+
 test('壊れた集計を渡されても、手で置いた値で動く', () => {
-  const m = buildModel(data, { cells: { window: { takkyu: ['x', -5], nope: [1, 1] }, nope: {} }, clubs: { takkyu: [NaN], zzz: [9, 9] } });
+  const m = buildModel(data, {
+    cells: { window: { takkyu: ['x', -5], nope: [1, 1] }, nope: {} }, clubs: { takkyu: [NaN], zzz: [9, 9] },
+    responses: { window: ['x', -10] }, mistakes: { takkyu: { nope: 200, tennis: -1, takkyu: 30 } },
+  });
   for (const v of m.p) assert.ok(v > 0 && v < 1);
   close(m.prior.reduce((a, b) => a + b, 0), 1);
+  assert.deepEqual(m.answerRate, model.answerRate);
+  assert.deepEqual(m.mistakes, model.mistakes);
 });

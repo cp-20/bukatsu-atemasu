@@ -4,6 +4,7 @@ import { mkdirSync } from 'node:fs';
 import { launch, PHONE } from './lib/browser.mjs';
 import { startApp } from './lib/app.mjs';
 import { idle, answerAs, pickTruth } from './lib/drive.mjs';
+import { packShare } from '../public/share.js';
 
 const args = process.argv.slice(2);
 const out = args.find((a) => !a.startsWith('--') && args[args.indexOf(a) - 1] !== '--only') ?? 'shots';
@@ -23,7 +24,7 @@ async function open(path = '/?still&seed=4', opt = PHONE) {
   page.on('response', (r) => r.status() >= 400 && problems.push(`${r.status()} ${r.url()}`));
   await page.goto(site.origin + path);
   await page.evaluate(() => document.fonts.ready);
-  await idle(page);
+  if (!path.startsWith('/aruaru/')) await idle(page);
   return page;
 }
 
@@ -33,8 +34,33 @@ const shots = {
     await page.screenshot({ path: `${out}/01-start.png` });
   },
   async startShared() {
-    const page = await open('/r/takkyu?still&seed=4');
+    const page = await open('/r/' + packShare('takkyu', '10210011') + '?still&seed=4');
     await page.screenshot({ path: `${out}/02-start-shared.png` });
+    const narrow = await open('/r/' + packShare('miss', '102'.repeat(6)) + '?still', NARROW);
+    await narrow.screenshot({ path: `${out}/21-narrow-shared.png` });
+  },
+  async aruaru() {
+    const first = await open();
+    await first.locator('#start').click();
+    await answerAs(first, 'takkyu');
+    await first.locator('.ans[data-a="1"]').click();
+    await first.locator('#thread textarea').fill('ラバーを貼り替えた日は、まず友達に触らせたくなる。');
+    await first.locator('#thread button[type="submit"]').click();
+    await first.locator('#thread article').waitFor();
+    const id = await first.locator('#thread article').first().getAttribute('data-id');
+    for (const [name, options] of [['phone', PHONE], ['desktop', DESKTOP], ['narrow', NARROW]]) {
+      const page = await open('/?still&seed=4', options);
+      await page.locator('#start').click();
+      await answerAs(page, 'takkyu');
+      await page.locator('.ans[data-a="1"]').click();
+      await page.locator('#thread .like').click();
+      await page.locator('#thread .like[aria-pressed="true"]').waitFor();
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({ path: `${out}/22-entries-${name}.png`, fullPage: true });
+      await page.goto(site.origin + '/aruaru/' + id);
+      await page.locator('#thread .like').waitFor();
+      await page.screenshot({ path: `${out}/23-post-${name}.png` });
+    }
   },
   async play() {
     const page = await open();

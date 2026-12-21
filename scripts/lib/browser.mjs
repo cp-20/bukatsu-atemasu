@@ -8,7 +8,7 @@ import { homedir } from 'node:os';
 import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
 import { chromium } from 'playwright-core';
 
-const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8', '.xml': 'application/xml', '.json': 'application/json' };
 
 /** 回線の制限が圧縮後の本文にかかるよう、Worker と静的ファイルを同じ方法で配る。 */
 export function send(req, res, status, headers, body) {
@@ -41,7 +41,8 @@ export async function serve(root = 'public', handler = null) {
       if (handler && (await handler(req, res))) return;
       const url = new URL(req.url, 'http://x');
       let path = normalize(decodeURIComponent(url.pathname));
-      if (path === '/' || path.startsWith('/r/')) path = '/index.html';
+      if (path.startsWith('/r/')) path = '/index.html';
+      if (path.endsWith('/')) path += 'index.html';
       const file = join(base, path);
       if (!file.startsWith(base + sep)) throw new Error('outside');
       const body = await readFile(file);

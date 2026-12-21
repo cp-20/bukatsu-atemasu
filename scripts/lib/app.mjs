@@ -1,6 +1,6 @@
 // 手元で動かすための代役。テストと画面の撮影が使う。
 // D1 は本物と同じ SQLite にマイグレーションを流して作り、配信は Wrangler と同じ成果物と src/worker.js を使う。
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,7 +13,9 @@ const read = (path) => readFileSync(new URL(path, ROOT), 'utf8');
 
 export function fakeD1() {
   const db = new DatabaseSync(':memory:');
-  db.exec(read('migrations/0001_init.sql'));
+  for (const file of readdirSync(new URL('migrations/', ROOT)).filter((file) => file.endsWith('.sql')).sort()) {
+    db.exec(read('migrations/' + file));
+  }
   const prepare = (sql) => {
     let args = [];
     const st = {
@@ -34,9 +36,7 @@ export function makeEnv(extra = {}, html) {
     ASSETS: {
       async fetch(req) {
         const { pathname } = new URL(req.url);
-        // 共有画像の上の部分は、作りおきのファイルをそのまま返す
-        const top = pathname.match(/^\/og\/([a-z]+)\.top$/);
-        if (top && existsSync(new URL(`public/og/${top[1]}.top`, ROOT))) return new Response(readFileSync(new URL(`public/og/${top[1]}.top`, ROOT)));
+        if (/^\/og\/(print|hand|emoji)\.ttf$/.test(pathname)) return new Response(readFileSync(new URL('public' + pathname, ROOT)));
         if (pathname !== '/') return new Response('not found', { status: 404 });
         // Worker 単体のテストでは、最初に表紙を開くときだけ組み立てる。
         const page = html ?? (testPage ??= buildPage().html);
@@ -55,7 +55,7 @@ export async function startApp() {
   const env = makeEnv({}, writeSite(root));
   const site = await serve(root, async (req, res) => {
     const { pathname } = new URL(req.url, 'http://x');
-    if (!(pathname === '/' || pathname.startsWith('/r/') || pathname.startsWith('/card/') || pathname.startsWith('/api/'))) return false;
+    if (!(pathname === '/' || /^\/aruaru\/\d+(?:\/|$)/.test(pathname) || pathname.startsWith('/r/') || pathname.startsWith('/card/') || pathname.startsWith('/api/'))) return false;
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const request = new Request(`http://${req.headers.host}${req.url}`, {

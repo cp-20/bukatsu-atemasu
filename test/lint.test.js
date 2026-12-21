@@ -11,7 +11,7 @@ import { join } from 'node:path';
 function lintWith(file, edit) {
   const dir = mkdtempSync(join(tmpdir(), 'bukatsu-lint-'));
   try {
-    for (const path of ['public/index.html', 'public/style.css', 'public/app.js', 'public/data.js', 'src/worker.js', 'scripts/lint-design.mjs', 'scripts/lib/charset.mjs']) {
+    for (const path of ['public/index.html', 'public/style.css', 'public/app.js', 'public/data.js', 'public/share.js', 'src/worker.js', 'scripts/lint-design.mjs', 'scripts/lib/charset.mjs']) {
       cpSync(path, join(dir, path), { recursive: true });
     }
     if (file) {
