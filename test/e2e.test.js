@@ -1274,6 +1274,17 @@ e2e('切り出した全字を、配信された書体だけで描ける', async 
   }
 });
 
+async function showAllPostHeadings(page) {
+  const title = page.locator('h1');
+  await title.evaluate(async (h, names) => {
+    h.textContent = names + 'あるある';
+    // 差し替えた直後は書体が読み込み済みでも、実際に描いた字の一覧がまだ空のことがある。
+    await document.fonts.ready;
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }, data.CLUBS.map((c) => c.name).join(''));
+  return title;
+}
+
 e2e('投稿の部名を切り出した書体でも、画素比1の画面で元の字と線の位置が揃う', async (t) => {
   resetDb();
   t.after(resetDb);
@@ -1283,10 +1294,7 @@ e2e('投稿の部名を切り出した書体でも、画素比1の画面で元�
   const page = await browser.newPage({ deviceScaleFactor: 1, locale: 'ja-JP' });
   t.after(() => page.close());
   await page.goto(app.origin + '/aruaru/' + row.lastInsertRowid);
-  const title = page.locator('h1');
-  const names = data.CLUBS.map((c) => c.name).join('');
-  await title.evaluate((h, names) => { h.textContent = names + 'あるある'; }, names);
-  await page.evaluate(() => document.fonts.ready);
+  const title = await showAllPostHeadings(page);
   const compact = await title.screenshot();
   await title.evaluate(async (h) => {
     const full = new FontFace('Reference', 'url(/fonts/klee.woff2)', { weight: '600' });
@@ -1498,7 +1506,7 @@ e2e('的中の下に部活ごとのあるあるが並ぶ。2台で投稿、い�
     return performance.getEntriesByType('resource').map((r) => new URL(r.name).pathname);
   });
   assert.ok(fonts.includes('/fonts/klee-post.woff2') && !fonts.includes('/fonts/klee.woff2'), fonts.join(' '));
-  await shared.locator('h1').evaluate((h, names) => { h.textContent = names + 'あるある'; }, data.CLUBS.map((c) => c.name).join(''));
+  await showAllPostHeadings(shared);
   await checkFonts(shared, [['h1', /Klee One/]]);
   const image = await shared.locator('meta[property="og:image"]').getAttribute('content');
   assert.equal(await shared.locator('meta[name="twitter:image:alt"]').getAttribute('content'), '卓球部あるある。' + text);
