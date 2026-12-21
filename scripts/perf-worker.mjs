@@ -141,12 +141,20 @@ async function measure() {
     for (let i = 0; i < data.CLUBS.length; i++) playOnce(model, data, i, rng, { noise: 1, unk: 0.08 });
   }, { n: Math.min(11, runs) });
 
-  // 外れのあとに届く正解そのものの処理を測る。最初の送信は計測の外。
+  // 外れを数えたあとに届く正解と、その差分集計。最初の送信と集計は計測の外。
   const corrections = Array.from({ length: runs + 3 }, (_, i) => ({
     ...play(posts + runs + 4 + i), hit: 0, guesses: ['tennis', 'yakyu'], truth: null,
   }));
   for (const miss of corrections) await request('/api/plays', miss);
+  await aggregate(env, now);
+  const prior = db.prepare('SELECT body, last_correction_id FROM snapshot WHERE id = 1').get();
   await time('POST /api/plays correction', (i) => request('/api/plays', { ...corrections[i], truth: 'takkyu' }));
+  const reset = db.prepare('UPDATE snapshot SET body = ?, last_correction_id = ? WHERE id = 1');
+  await time('aggregate corrections', () => aggregate(env, now), {
+    before: () => reset.run(prior.body, prior.last_correction_id),
+  });
+  const current = db.prepare('SELECT last_correction_id FROM snapshot WHERE id = 1').get();
+  if (current.last_correction_id <= prior.last_correction_id) throw new Error('訂正を反映できなかった');
 }
 
 try {
