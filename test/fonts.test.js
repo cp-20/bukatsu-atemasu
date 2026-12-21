@@ -21,7 +21,7 @@ test('画面に出る文字が、書体ごとに切り出したフォントに�
   const print = have.klee;
   const hand = have.kurenaido;
   covers(have['klee-cover'], '時他現道');
-  covers(print, '現置想THEZOCQSLUox');
+  covers(print, '現置想進面THEZOCQSLUox');
   for (const name of ['kurenaido', 'kurenaido-cover']) covers(have[name], '他来用道');
   covers(have['klee-cover'], '部活動調査票中学の部活、当てますはじめる');
   covers(have['kurenaido-cover'], '、0123456789問でバレた。そっちは？逃げ切った');

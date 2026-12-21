@@ -22,11 +22,32 @@ export function fakeD1() {
       bind: (...a) => ((args = a), st),
       run: async () => ({ success: true, meta: { changes: Number(db.prepare(sql).run(...args).changes) } }),
       all: async () => ({ results: db.prepare(sql).all(...args) }),
+      raw: async () => {
+        const query = db.prepare(sql);
+        query.setReturnArrays(true);
+        return query.all(...args);
+      },
       first: async () => db.prepare(sql).get(...args) ?? null,
+      execute() {
+        const query = db.prepare(sql);
+        if (query.columns().length) return { success: true, results: query.all(...args) };
+        return { success: true, results: [], meta: { changes: Number(query.run(...args).changes) } };
+      },
     };
     return st;
   };
-  return { prepare, raw: db };
+  const batch = async (statements) => {
+    db.exec('BEGIN');
+    try {
+      const results = statements.map((statement) => statement.execute());
+      db.exec('COMMIT');
+      return results;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  };
+  return { prepare, batch, raw: db };
 }
 
 let testPage;
@@ -36,7 +57,7 @@ export function makeEnv(extra = {}, html) {
     ASSETS: {
       async fetch(req) {
         const { pathname } = new URL(req.url);
-        if (/^\/og\/(print|hand|emoji)\.ttf$/.test(pathname)) return new Response(readFileSync(new URL('public' + pathname, ROOT)));
+        if (/^\/og\/(print|hand|clubs|emoji)\.ttf$/.test(pathname)) return new Response(readFileSync(new URL('public' + pathname, ROOT)));
         if (pathname !== '/') return new Response('not found', { status: 404 });
         // Worker 単体のテストでは、最初に表紙を開くときだけ組み立てる。
         const page = html ?? (testPage ??= buildPage().html);

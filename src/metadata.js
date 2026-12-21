@@ -1,10 +1,13 @@
 // 表紙、共有された結果、あるあるで検索とSNSに同じ情報を渡す。
 import { LIMITS } from '../public/engine.js';
 
-export const CARD = { width: 1200, height: 630, version: 3 };
+export const CARD = { width: 1200, height: 630, version: 4 };
 export const cardUrl = (origin, token) => `${origin}/card/${token}.png?v=${CARD.version}`;
 export const ORIGIN = 'https://bukatsu.cp20.dev';
 export const TITLE = '中学の部活、当てます';
+export const postHeading = (name) => name + 'あるある';
+// HTMLが届き切る前に、モジュールと同じURLと認証モードで取得を始める。
+export const preloadScript = (src) => `<${src}>; rel=preload; as=script; crossorigin; fetchpriority=high`;
 const RANGE = `${LIMITS.minQ}〜${LIMITS.maxQ}問`;
 const DESCRIPTION = `「廊下や階段で練習した？」放課後の思い出を○×でたどる無料の部活当てゲーム。運動部も文化部も帰宅部も、${RANGE}で中学のときの部活を予想します。当たったら、同じ部活のあるあるに「いいね」や投稿も。登録不要です。`;
 

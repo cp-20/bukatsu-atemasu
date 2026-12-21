@@ -2,10 +2,16 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "bukatsu-atemasu",
   "main": "src/worker.js",
+  "minify": true,
+  "alias": {
+    "#catalog": "./dist/catalog.json",
+    "#post-styles": "./dist/post-styles.json"
+  },
   "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
   "build": {
     "command": "node scripts/build.mjs",
-    "watch_dir": ["public", "scripts/lib/assets.mjs", "src/analytics-worker.js", "scripts/build.mjs", "src/metadata.js"]
+    "watch_dir": ["public", "scripts/lib/assets.mjs", "scripts/lib/build-tops.mjs", "scripts/lib/post-styles.mjs", "src/analytics-worker.js", "scripts/build.mjs", "src/metadata.js", "src/catalog.js", "src/card.js", "src/png.js", "src/stamps.json"]
   },
   "assets": {
     "directory": "./dist/site",

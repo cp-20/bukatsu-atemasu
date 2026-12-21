@@ -10,6 +10,7 @@
  * - 動かすのは transform / opacity / 線の出かた / 色だけ (レイアウトを動かさない)。
  *   緩急は --ease (出る・止まる) と --ease-pen (ペンで書く) の2本。くり返す動きは使わない。
  *   出入りと判子の動きは app.js が付ける
+ * 投稿の共有ページを作るときは、game-only で囲んだ範囲を省く。
  */
 
 @font-face {
@@ -120,6 +121,7 @@ a {
   outline-offset: 2px;
 }
 
+/* game-only */
 .defs {
   position: absolute;
 }
@@ -251,6 +253,8 @@ a {
   opacity: 0.5;
 }
 
+/* /game-only */
+
 /* ---- ボタン ---- */
 
 /* 押した瞬間に沈み、離すとゆっくり戻る */
@@ -301,6 +305,7 @@ a {
   }
 }
 
+/* game-only */
 .textlink {
   align-self: flex-start;
   height: 44px;
@@ -1129,6 +1134,8 @@ a {
   }
 }
 
+/* /game-only */
+
 .manual-copy {
   grid-column: 1 / -1;
   display: block;
@@ -1142,6 +1149,7 @@ a {
   font-size: 16px;
 }
 
+/* game-only */
 /* ---- 遊び方 ---- */
 
 .about {
@@ -1251,6 +1259,8 @@ a {
 .about .privacy summary {
   text-align: center;
 }
+
+/* /game-only */
 
 .privacy {
   margin: 0;

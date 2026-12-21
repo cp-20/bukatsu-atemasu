@@ -1,6 +1,7 @@
 // 配信用・計測用・1ファイル版で共通の組み立て。public/ の原稿は書きかえない。
 import { buildSync, transformSync } from 'esbuild';
 import { libDirPath } from '@qwik.dev/partytown/utils';
+import { createHash } from 'node:crypto';
 import { cpSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,37 +54,45 @@ function bundle(script) {
 }
 
 // 部活名の照合や既定値の展開はビルド時に済ませる。
-// 約8割のセルに同じ2%が入る。残りの値と、その直前に2%が続く個数を別々の文字列にして圧縮を効かせる。
-// 0は空白 (文字コード32)。割合は最大の98%からの差にすると、3〜98%が1字ずつに収まる。
+// 割合の約8割は2%。それ以外の位置と値だけを、同種のデータが続くように分けて圧縮する。
 export function gameData(single) {
   const clubs = single ? CLUBS : CLUBS.map(({ memo, ...club }) => club);
-  let gaps = '', rates = '', gap = 0;
-  const questions = QUESTIONS.map(({ id, q, k, p, w, x, topic, direct, implies }) => {
-    for (const v of p) {
-      if (v === 0.02) {
-        gap++;
-      } else {
-        gaps += String.fromCharCode(32 + gap);
-        rates += String.fromCharCode(32 + 98 - Math.round(v * 100));
-        gap = 0;
-      }
+  const column = (key) => {
+    const values = QUESTIONS.map((q) => q[key]);
+    if (values.some((v) => v?.includes('~'))) return JSON.stringify(values);
+    return JSON.stringify(values.join('~')) + ".split('~')";
+  };
+  let gaps = '', rates = '', skip = 0;
+  for (const { p } of QUESTIONS) {
+    for (const value of p) {
+      if (value === 0.02) { skip++; continue; }
+      const percent = Math.round(value * 100);
+      if (percent / 100 !== value || skip > 0xffff - 32) throw new Error('割合を整数で記録できない');
+      // 空白 (32) から、割合は最大の98%からの差で記録する。
+      gaps += String.fromCharCode(32 + skip);
+      rates += String.fromCharCode(32 + 98 - percent);
+      skip = 0;
     }
-    return [id, q, k, w, x, topic, direct, implies];
-  });
-  gaps += String.fromCharCode(32 + gap);
+  }
   const data = JSON.stringify({ CLUBS: clubs, NEAR, DATA_VERSION, OTHER_MAX });
   return `const data = ${data};
     {
+      const size = data.CLUBS.length;
+      const text = ${column('q')}, keys = ${column('k')}, groups = ${column('x')}, topics = ${column('topic')};
+      const implied = ${column('implies')};
+      const weights = ${JSON.stringify(QUESTIONS.map((q) => q.w))};
+      const direct = '${QUESTIONS.map((q) => Number(q.direct)).join('')}';
+      data.QUESTIONS = ${column('id')}.map((id, i) => ({
+        id, q: text[i], k: keys[i], p: Array(size).fill(0.02), w: weights[i],
+        x: groups[i] || null, topic: topics[i], direct: direct[i] === '1', implies: implied[i] || null,
+      }));
       const gaps = ${JSON.stringify(gaps)}, rates = ${JSON.stringify(rates)};
-      let pos = 0, left = gaps.charCodeAt(0) - 32;
-      function nextRate() {
-        if (left > 0) { left--; return 0.02; }
-        const value = 98 - (rates.charCodeAt(pos++) - 32);
-        left = gaps.charCodeAt(pos) - 32;
-        return value / 100;
+      let pos = 0;
+      for (let i = 0; i < rates.length; i++) {
+        pos += gaps.charCodeAt(i) - 32;
+        data.QUESTIONS[Math.floor(pos / size)].p[pos % size] = (98 - (rates.charCodeAt(i) - 32)) / 100;
+        pos++;
       }
-      data.QUESTIONS = ${JSON.stringify(questions)}.map(([id, q, k, w, x, topic, direct, implies]) =>
-        ({ id, q, k, p: data.CLUBS.map(nextRate), w, x, topic, direct, implies }));
     }`;
 }
 
@@ -92,9 +101,15 @@ export function buildPage({ single = false, embed = 0 } = {}) {
   const js = bundle(app);
   const css = styles(single, embed);
   let html = read('index.html').replace(/<link rel="preload" href="\/fonts\/[^"]+" as="font" type="font\/woff2" crossorigin>\n/g, '');
+  // 置き換え用の目印を残し、表紙からソースの解説とインデントを除く。
+  html = html.replace(/<!-- [\s\S]*?-->/g, '').replace(/^[ \t]+/gm, '')
+    .replace(/<script>([\s\S]*?)<\/script>/, (_, first) =>
+      '<script>' + transformSync(first, { minify: true, target: 'es2022' }).code + '</script>');
   html = swap(html, '<link rel="stylesheet" href="/style.css">', `<style>${css}</style>`);
   html = swap(html, '<!--privacy-->', single ? '' : privacyHtml);
   if (!single) {
+    const version = createHash('sha256').update(js).digest('hex').slice(0, 12);
+    html = html.replaceAll('"/app.js"', `"/app.js?v=${version}" fetchpriority="high"`);
     html = html.replace(/<!--og-->[\s\S]*?<!--\/og-->/, `<!--og-->\n${ogTags(ORIGIN)}\n<!--/og-->`);
     return { html, js };
   }

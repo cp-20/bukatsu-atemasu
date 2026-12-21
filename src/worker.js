@@ -7,19 +7,20 @@
 //   GET  /aruaru/<番号> と /aruaru/<番号>/og.png  公開中のあるあると共有画像
 //   10分ごと           plays を数え上げて snapshot に書く
 
-import { CLUBS, QUESTIONS, OTHER_MAX } from '../public/data.js';
+import catalog from '#catalog';
 import { LIMITS } from '../public/engine.js';
 import { communityFromToken, shareNote, unpackShare } from '../public/share.js';
 import { composeCard } from './card.js';
-import { cardUrl, contentPolicy, escapeHtml, ogTags } from './metadata.js';
-import { additions, approvedClubs, candidateFor, clubById, communityId, currentId, formerIds, promotedId, suggestedName } from './learned.js';
+import { cardUrl, contentPolicy, escapeHtml, ogTags, preloadScript } from './metadata.js';
+import { additions, aggregationInputs, candidateFor, clubById, communityId, currentId, formerIds, promotedId, suggestedName } from './learned.js';
 import { aruaru, aruaruPage } from './community.js';
 import clubFonts from './club-fonts.json' with { type: 'json' };
 
+const { CLUBS, OTHER_MAX } = catalog;
 const CLUB_IDS = new Set([...CLUBS.map((c) => c.id), ...additions.keys()]);
 const validId = (id) => CLUB_IDS.has(id) || communityId(id);
 const SHARE_SLUGS = [...CLUB_IDS, ...formerIds.keys(), 'miss']; // 共有リンクが指せる結果
-const QUESTION_IDS = new Set(QUESTIONS.map((q) => q.id));
+const QUESTION_IDS = new Set(catalog.questionIds);
 const MAX_BODY = 4096;
 const MAX_ANSWERS = LIMITS.maxQ + LIMITS.extraQ;
 const SETTLE_MS = 120_000; // 外れたあとに正解が届くのを待つ時間。これより新しい記録は、次の回に数える
@@ -98,20 +99,28 @@ async function postPlay(request, env) {
     const { success } = await env.PLAYS_LIMIT.limit({ key: request.headers.get('cf-connecting-ip') ?? 'unknown' });
     if (!success) return json({ error: 'slow down' }, 429);
   }
-  for (const id of new Set([play.g1, play.g2, play.truth])) {
-    if (communityId(id) && !await clubById(env.DB, id)) return json({ error: 'invalid' }, 400);
+  const ids = [...new Set([play.g1, play.g2, play.truth].filter(communityId))];
+  if (ids.length) {
+    // 的中したときは予想と正解に同じIDが入る。
+    const active = await env.DB.prepare(`SELECT count(*) AS n FROM community_clubs
+      WHERE enabled = 1 AND id IN (${ids.map(() => '?').join(',')})`)
+      .bind(...ids.map((id) => Number(id.slice(1)))).first();
+    if (active.n !== ids.length) return json({ error: 'invalid' }, 400);
   }
 
-  // 同じ pid の2通目は、外れた記録に正解を足すときだけ受けつける。
-  // 集計済みなら、この書き込みの中で訂正番号も割り当てる。集計前なら通常の集計が正解を読む。
+  // 正解を教わった外れだけが同じ pid の記録を更新できる。通常の記録では更新処理を準備しない。
+  // 集計済みの回を訂正したときは、正解を保存するのと同時に訂正番号を割り当てる。
+  const conflict = play.hit === 0 && play.truth !== null
+    ? `UPDATE SET truth = excluded.truth, truth_other = excluded.truth_other, suggested_name = excluded.suggested_name,
+         correction_id = CASE WHEN plays.id <= (SELECT last_play_id FROM snapshot WHERE id = 1)
+           THEN (SELECT COALESCE(MAX(correction_id), 0) + 1 FROM plays WHERE correction_id IS NOT NULL) END
+       WHERE plays.hit = 0 AND plays.truth IS NULL
+         AND plays.g1 = excluded.g1 AND plays.g2 = excluded.g2 AND plays.answers = excluded.answers`
+    : 'NOTHING';
   await env.DB.prepare(
     `INSERT INTO plays (pid, v, answers, n, g1, g2, truth, truth_other, hit, suggested_name)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-     ON CONFLICT (pid) DO UPDATE SET truth = excluded.truth, truth_other = excluded.truth_other, suggested_name = excluded.suggested_name,
-       correction_id = CASE WHEN plays.id <= (SELECT last_play_id FROM snapshot WHERE id = 1)
-         THEN (SELECT COALESCE(MAX(correction_id), 0) + 1 FROM plays WHERE correction_id IS NOT NULL) END
-     WHERE plays.hit = 0 AND plays.truth IS NULL AND excluded.hit = 0 AND excluded.truth IS NOT NULL
-       AND plays.g1 = excluded.g1 AND plays.g2 = excluded.g2 AND plays.answers = excluded.answers`,
+     ON CONFLICT (pid) DO ${conflict}`,
   )
     .bind(play.pid, play.v, play.answers, play.n, play.g1, play.g2, play.truth, play.other, play.hit, play.proposal)
     .run();
@@ -155,8 +164,8 @@ export function addToTally(tally, row, community = new Map()) {
 function learnTruth(tally, row, community, answers) {
   // 古い記録には、入力された部活と近い部活が両方入っている。1回の遊びは片方にだけ数える。
   const approved = community.get(row.suggested_name) ?? community.get(row.truth);
-  const added = approved ?? candidateFor(row.truth_other) ?? additions.get(row.truth);
-  const id = added?.id ?? promotedId(row.truth_other) ?? currentId(row.truth);
+  const added = approved ?? (row.truth_other ? candidateFor(row.truth_other) : null) ?? additions.get(row.truth);
+  const id = added?.id ?? (row.truth_other ? promotedId(row.truth_other) : null) ?? currentId(row.truth);
   if (!CLUB_IDS.has(id) && !approved) return;
   if (added?.near && !tally.clubs[id]) (tally.additions ??= []).push(added);
   const club = (tally.clubs[id] ??= [0, 0]);
@@ -185,13 +194,13 @@ function readSnapshot(body) {
 
 /** 新しい遊びと、集計後に届いた訂正を snapshot に足す。処理した件数を返す。 */
 export async function aggregate(env, now = Date.now()) {
-  const snap = await env.DB.prepare('SELECT last_play_id, last_correction_id, body FROM snapshot WHERE id = 1').first();
+  const before = new Date(now - SETTLE_MS).toISOString();
+  const { snap, community } = await aggregationInputs(env.DB, before);
   if (!snap) return 0;
   const previous = snap.last_play_id && readSnapshot(snap.body);
-  const before = new Date(now - SETTLE_MS).toISOString();
-  const community = await approvedClubs(env.DB, before);
   const registry = [...community.keys()].filter(communityId).join(',');
   const resume = previous?.version === TALLY_VERSION && previous.registry === registry;
+  if (!snap.pending && !snap.corrections && (resume || !snap.last_play_id)) return 0;
   const tally = resume ? previous : { ...emptyTally(), version: TALLY_VERSION, registry };
   const start = resume ? snap.last_play_id : 0;
   let last = start;
@@ -200,27 +209,29 @@ export async function aggregate(env, now = Date.now()) {
   let unanswered = 0;
   // 途中から続けるときだけ、すでに数えた範囲に届いた正解を別に読む。
   // 先頭から集計し直すときは、各回の最新の正解を読むので訂正分も処理済みになる。
-  if (resume) {
-    const { results } = await env.DB.prepare(
+  if (resume && snap.corrections) {
+    const corrections = await env.DB.prepare(
       'SELECT correction_id, answers, g1, g2, truth, truth_other, suggested_name, hit FROM plays WHERE correction_id > ?1 ORDER BY correction_id LIMIT ?2',
-    ).bind(corrected, BATCH).all();
-    for (const row of results) {
+    ).bind(corrected, BATCH).raw();
+    for (const [id, answers, g1, g2, truth, truth_other, suggested_name, hit] of corrections) {
+      const row = { answers, g1, g2, truth, truth_other, suggested_name, hit };
       learnTruth(tally, row, community, recordedAnswers(row));
-      corrected = row.correction_id;
+      corrected = id;
     }
-    added += results.length;
+    added += corrections.length;
   }
-  for (let i = 0; i < MAX_BATCHES; i++) {
-    const { results } = await env.DB.prepare('SELECT id, answers, g1, g2, truth, truth_other, suggested_name, hit FROM plays WHERE id > ?1 AND created_at < ?2 ORDER BY id LIMIT ?3')
+  for (let i = 0; (!resume || snap.pending) && i < MAX_BATCHES; i++) {
+    // D1に全行を列名つきのオブジェクトに変換させず、集計する行だけを順に取り出す。
+    const rows = await env.DB.prepare('SELECT id, answers, g1, g2, truth, truth_other, suggested_name, hit FROM plays WHERE id > ?1 AND created_at < ?2 ORDER BY id LIMIT ?3')
       .bind(last, before, BATCH)
-      .all();
-    for (const row of results) {
-      if (row.truth === null) unanswered++;
-      addToTally(tally, row, community);
+      .raw();
+    for (const [id, answers, g1, g2, truth, truth_other, suggested_name, hit] of rows) {
+      if (truth === null) unanswered++;
+      addToTally(tally, { answers, g1, g2, truth, truth_other, suggested_name, hit }, community);
+      last = id;
     }
-    added += results.length;
-    if (results.length) last = results[results.length - 1].id;
-    if (results.length < BATCH) break;
+    added += rows.length;
+    if (rows.length < BATCH) break;
   }
   if (!added) return 0;
   tally.at = new Date(now).toISOString();
@@ -245,13 +256,18 @@ async function getModel(request, env, ctx) {
   const key = new Request(new URL('/api/model?v=' + TALLY_VERSION, request.url).href);
   const cached = await cache?.match(key);
   if (cached) return cached;
-  const row = await env.DB.prepare('SELECT body FROM snapshot WHERE id = 1').first();
-  const snapshot = readSnapshot(row?.body);
-  // 再集計前に新旧の候補が二重に出ないよう、旧版からは全体の成績だけ受け取る。
-  let body = snapshot ? row.body : JSON.stringify(emptyTally());
-  if (snapshot?.version != null && snapshot.version !== TALLY_VERSION) {
-    const { n, hit1, hit2, miss } = snapshot;
-    body = JSON.stringify({ ...emptyTally(), n, hit1, hit2, miss });
+  // 現行版の正常な JSON は、数万個の集計セルを Worker でもう一度展開せずそのまま返す。
+  const row = await env.DB.prepare(`SELECT body, CASE WHEN json_valid(body) THEN json_extract(body, '$.version') END AS version
+    FROM snapshot WHERE id = 1`).first();
+  let body = row?.body;
+  if (row?.version !== TALLY_VERSION) {
+    const snapshot = readSnapshot(body);
+    // 再集計前に新旧の候補が二重に出ないよう、旧版からは全体の成績だけ受け取る。
+    if (!snapshot) body = JSON.stringify(emptyTally());
+    else if (snapshot.version != null && snapshot.version !== TALLY_VERSION) {
+      const { n, hit1, hit2, miss } = snapshot;
+      body = JSON.stringify({ ...emptyTally(), n, hit1, hit2, miss });
+    }
   }
   const res = new Response(body, {
     headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=300', 'x-robots-tag': 'noindex' },
@@ -267,56 +283,82 @@ async function inlineHash(text) {
   return 'sha256-' + btoa(String.fromCharCode(...new Uint8Array(digest)));
 }
 
-async function card(url, env, ctx, { token, club, marks }) {
+const cardHeaders = {
+  'content-type': 'image/png',
+  'cache-control': 'public, max-age=31536000, immutable',
+  'x-robots-tag': 'noindex',
+  'x-content-type-options': 'nosniff',
+};
+
+async function card(url, env, ctx, { token, club, marks }, head) {
+  if (head) return new Response(null, { headers: cardHeaders });
   const cache = globalThis.caches?.default;
   const key = new Request(cardUrl(url.origin, token));
   const cached = await cache?.match(key);
   if (cached) return cached;
-  const png = await composeCard(env, url, club?.name, marks);
-  const res = new Response(png, {
-    headers: {
-      'content-type': 'image/png',
-      // 同じ URL からは、いつも同じ画像ができる
-      'cache-control': 'public, max-age=31536000, immutable',
-      'x-robots-tag': 'noindex',
-      'x-content-type-options': 'nosniff',
-    },
-  });
+  const preset = club?.near ? null : club?.id ?? 'miss';
+  const png = await composeCard(env, url, club?.name, marks, preset);
+  const res = new Response(png, { headers: cardHeaders });
   if (cache) ctx.waitUntil(cache.put(key, res.clone()));
   return res;
 }
 
+// 配信先ごとに共通の原稿だけを保つ。別リクエストのストリームや処理中のPromiseは共有しない。
+const templates = new WeakMap();
+
 async function page(env, url, share) {
-  const res = await env.ASSETS.fetch(new Request(new URL('/', url).href));
-  if (!res.ok) return res;
-  // 共有リンクだけに赤ペンの1行を同梱する。URL の文字列は CSS に入れず、ハッシュも差しこみ後に作る。
-  let template = await res.text();
+  let base = templates.get(env.ASSETS);
+  if (!base) {
+    const res = await env.ASSETS.fetch(new Request(new URL('/', url).href));
+    if (!res.ok) return res;
+    const source = await res.text();
+    const [head, tail] = source.split(/<!--og-->[\s\S]*?<!--\/og-->/);
+    const css = tail.match(/<style>([\s\S]*?)<\/style>/)[1];
+    const [style, script] = await Promise.all([inlineHash(css), inlineHash(tail.match(/<script>([\s\S]*?)<\/script>/)[1])]);
+    const app = tail.match(/<script type="module" src="(\/app\.js\?v=[a-f0-9]+)"/)[1];
+    base = { head, tail, css, script, link: preloadScript(app), policy: contentPolicy(style, script), faces: new Map() };
+    templates.set(env.ASSETS, base);
+  }
+  let { tail, policy } = base;
   if (share) {
     const { club, marks } = share;
-    const font = clubFonts.clubs[club?.name] ?? clubFonts.miss;
-    const chars = clubFonts.chars + (club && !club.near ? club.name : '');
-    const range = [...new Set(chars)].map((ch) => 'U+' + ch.codePointAt(0).toString(16)).join(',');
-    const face = `@font-face{font-family:"Zen Kurenaido";font-weight:400;font-display:block;src:url(data:font/woff2;base64,${font});unicode-range:${range}}`;
+    // CSS と CSP は同じ書体なら共通。辞書外の名前・回答・URL は保存しない。
+    const name = club && !club.near ? club.name : '';
+    let face = base.faces.get(name);
+    if (!face) {
+      const font = clubFonts.clubs[name] ?? clubFonts.miss;
+      const range = [...new Set(clubFonts.chars + name)].map((ch) => 'U+' + ch.codePointAt(0).toString(16)).join(',');
+      const rule = `@font-face{font-family:"Zen Kurenaido";font-weight:400;font-display:block;src:url(data:font/woff2;base64,${font});unicode-range:${range}}`;
+      face = { rule, policy: contentPolicy(await inlineHash(base.css + rule), base.script) };
+      base.faces.set(name, face);
+    }
+    policy = face.policy;
     const note = shareNote(club?.name, marks.length).split(/(?<=[、。])/)
       .map((phrase) => `<span class="ph">${escapeHtml(phrase)}</span>`).join('');
-    template = template.replace('</style>', face + '</style>')
+    tail = tail.replace('</style>', face.rule + '</style>')
       .replace('id="from" hidden></p>', `id="from" data-marks="${marks}">${note}</p>`)
       .replace('>はじめる</button>', '>私のも当てて</button>');
   }
-  const [style, script] = await Promise.all([
-    inlineHash(template.match(/<style>([\s\S]*?)<\/style>/)[1]),
-    inlineHash(template.match(/<script>([\s\S]*?)<\/script>/)[1]),
-  ]);
-  const html = template.replace(/<!--og-->[\s\S]*?<!--\/og-->/, ogTags(url.origin, share));
+  let html;
+  if (share === undefined) {
+    // ホストごとに異なる絶対URLを混ぜない。直近の表紙1つだけをUTF-8で持つ。
+    if (base.home?.origin !== url.origin) {
+      base.home = { origin: url.origin, bytes: new TextEncoder().encode(base.head + ogTags(url.origin) + tail) };
+    }
+    html = base.home.bytes;
+  } else {
+    html = base.head + ogTags(url.origin, share) + tail;
+  }
   return new Response(html, {
     status: share === null ? 404 : 200,
     headers: {
       'content-type': 'text/html; charset=utf-8',
       // no-transform: 配信の途中で HTML に解析用のタグを足されないようにする
       'cache-control': 'public, max-age=300, no-transform',
+      link: base.link,
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'strict-origin-when-cross-origin',
-      'content-security-policy': contentPolicy(style, script),
+      'content-security-policy': policy,
     },
   });
 }
@@ -350,7 +392,7 @@ export default {
     if (shared) return page(env, url, await readResult(shared[1], env));
     const image = read && pathname.match(/^\/card\/([0-9A-Za-z]+)\.png$/);
     const drawn = image && await readResult(image[1], env);
-    if (drawn) return card(url, env, ctx, drawn);
+    if (drawn) return card(url, env, ctx, drawn, request.method === 'HEAD');
     if (pathname.startsWith('/card/')) return new Response('not found', { status: 404 });
     return env.ASSETS.fetch(request);
   },

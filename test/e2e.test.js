@@ -501,6 +501,42 @@ e2e('○ と × は、質問のあいだも判定のときも同じ場所にあ�
   await close();
 });
 
+e2e('印を見せている間と次の質問が出始めたときの連打は回答に数えない', async (t) => {
+  const { page, close } = await open('/?seed=4');
+  t.after(close);
+  await page.locator('#start').click();
+  await idle(page);
+  // 経過時間の推測ではなく、ボタンを押した直後と質問番号の更新直後にもう一度押す。
+  const busy = await page.evaluate(async () => {
+    const number = document.getElementById('qno');
+    const repeated = document.querySelector('.ans[data-a="0"]');
+    const states = [];
+    function repeat() {
+      states.push(document.documentElement.dataset.busy);
+      repeated.click();
+    }
+    const changed = new Promise((resolve) => {
+      const observer = new MutationObserver(() => {
+        observer.disconnect();
+        repeat();
+        resolve();
+      });
+      observer.observe(number, { childList: true });
+    });
+    document.querySelector('.ans[data-a="1"]').click();
+    repeat();
+    await changed;
+    return states;
+  });
+  assert.deepEqual(busy, ['1', '1']);
+  await idle(page);
+  assert.equal(await page.locator('#qno').innerText(), '第2問');
+  assert.equal(await page.locator('#cells li').count(), 2);
+  await page.locator('.ans[data-a="0"]').click();
+  await idle(page);
+  assert.equal(await page.locator('#qno').innerText(), '第3問');
+});
+
 e2e('答えてから次の質問に答えられるまでが短い', async () => {
   const { page, close } = await open('/?seed=4');
   await page.locator('#start').click();
@@ -990,6 +1026,35 @@ e2e('件数が少ないうちは、的中率を出さない', async () => {
   resetDb();
 });
 
+e2e('最初の集計が遅くてもすぐ回答できる。回答後に届いた集計で途中の出題を変えない', async (t) => {
+  const context = await browser.newContext(PHONE);
+  t.after(() => context.close());
+  const page = await context.newPage();
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  await page.route('**/api/model', async (route) => {
+    await gate.promise;
+    const responses = Object.fromEntries(data.QUESTIONS.map(({ id }) => [id, id === 'mame' ? [1000, 0] : [0, 100000]]));
+    await route.fulfill({ json: { n: 100, hit1: 80, hit2: 10, miss: 10, clubs: {}, cells: {}, responses } });
+  });
+  await page.goto(app.origin + '/?still&seed=7');
+  await page.locator('#start').click();
+  const reference = new Game(buildModel(data), mulberry32(7));
+  for (let i = 0; i < 4; i++) {
+    await idle(page);
+    assert.equal((await currentQuestion(page)).id, data.QUESTIONS[reference.question].id);
+    if (i === 1) {
+      gate.resolve();
+      await page.waitForFunction(() => {
+        const text = document.getElementById('crowd').textContent;
+        return text.includes('100') && text.includes('90%');
+      }, null, { timeout: 3000 });
+    }
+    await page.locator('.ans[data-a="1"]').click();
+    reference.answer(YES);
+  }
+});
+
 e2e('開いたままの「もう一度」でも、新しい集計を待たずに始め、届いたら次の出題に使う', async (t) => {
   resetDb();
   t.after(resetDb);
@@ -1209,6 +1274,28 @@ e2e('切り出した全字を、配信された書体だけで描ける', async 
   }
 });
 
+e2e('投稿の部名を切り出した書体でも、画素比1の画面で元の字と線の位置が揃う', async (t) => {
+  resetDb();
+  t.after(resetDb);
+  const db = app.env.DB.raw;
+  const play = db.prepare("INSERT INTO plays(pid,v,answers,n,g1,truth,hit) VALUES ('font','test','[]',5,'takkyu','takkyu',1)").run();
+  const row = db.prepare("INSERT INTO aruaru(play_id,club,author,body) VALUES (?, 'takkyu', 'test', '卓球のあるある')").run(play.lastInsertRowid);
+  const page = await browser.newPage({ deviceScaleFactor: 1, locale: 'ja-JP' });
+  t.after(() => page.close());
+  await page.goto(app.origin + '/aruaru/' + row.lastInsertRowid);
+  const title = page.locator('h1');
+  const names = data.CLUBS.map((c) => c.name).join('');
+  await title.evaluate((h, names) => { h.textContent = names + 'あるある'; }, names);
+  await page.evaluate(() => document.fonts.ready);
+  const compact = await title.screenshot();
+  await title.evaluate(async (h) => {
+    const full = new FontFace('Reference', 'url(/fonts/klee.woff2)', { weight: '600' });
+    document.fonts.add(await full.load());
+    h.style.fontFamily = 'Reference';
+  });
+  assert.ok(compact.equals(await title.screenshot()), '見出し用の書体で線の位置が変わった');
+});
+
 // 書体は、どの文字をどの書体で出すかを決めて切り出している (scripts/lib/charset.mjs)。
 // 文言を足したのに切り出しの決まりを直していないと、その字だけ端末の書体で出る。実際に描いた書体を、画面ごとに調べる。
 async function strayGlyphs(page) {
@@ -1406,6 +1493,13 @@ e2e('的中の下に部活ごとのあるあるが並ぶ。2台で投稿、い�
   const shared = await second.context().newPage();
   await shared.goto(app.origin + '/aruaru/' + postId);
   await shared.locator('.like').waitFor();
+  const fonts = await shared.evaluate(async () => {
+    await document.fonts.ready;
+    return performance.getEntriesByType('resource').map((r) => new URL(r.name).pathname);
+  });
+  assert.ok(fonts.includes('/fonts/klee-post.woff2') && !fonts.includes('/fonts/klee.woff2'), fonts.join(' '));
+  await shared.locator('h1').evaluate((h, names) => { h.textContent = names + 'あるある'; }, data.CLUBS.map((c) => c.name).join(''));
+  await checkFonts(shared, [['h1', /Klee One/]]);
   const image = await shared.locator('meta[property="og:image"]').getAttribute('content');
   assert.equal(await shared.locator('meta[name="twitter:image:alt"]').getAttribute('content'), '卓球部あるある。' + text);
   assert.deepEqual(await shared.evaluate(async (url) => {
@@ -1451,6 +1545,7 @@ e2e('あるあるが多くても上位の投稿からすぐ書き足せて、続
   const shareY = () => page.locator('#share').evaluate((button) => button.getBoundingClientRect().top + scrollY);
   const initial = await shareY();
   assert.ok(initial < (await thread.boundingBox()).y);
+  const first = await posts.first().elementHandle();
   const text = '台を片付けた瞬間にもう一試合したくなる';
   await thread.locator('textarea').fill(text);
   await thread.locator('button[type="submit"]').click();
@@ -1462,6 +1557,10 @@ e2e('あるあるが多くても上位の投稿からすぐ書き足せて、続
   }
   await thread.locator('.more').waitFor({ state: 'hidden', timeout: 5000 });
   assert.equal(new Set(await posts.allTextContents()).size, 15);
+  assert.ok(await first.evaluate((p) => p.isConnected), '既に描いた投稿は、続きの読み込みで作り直さない');
+  await first.evaluate((p) => p.closest('article').querySelector('.like').click());
+  await thread.locator('article:first-child .like[aria-pressed="true"]').waitFor();
+  assert.equal(await thread.locator('article:first-child .like').innerText(), '2');
   assert.equal(await shareY(), initial, '投稿をすべて開いても、結果の共有は遠くならない');
 });
 

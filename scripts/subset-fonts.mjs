@@ -4,7 +4,7 @@
 // 元のフォントは .cache/fonts/ に置く。無ければ google/fonts から取得する。
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, statSync } from 'node:fs';
-import { fontVersion, usedChars } from './lib/charset.mjs';
+import { fontVersion, KLEE_GUIDES, usedChars } from './lib/charset.mjs';
 import { CLUBS } from '../public/data.js';
 
 const FONTS = [
@@ -59,6 +59,11 @@ for (const font of FONTS) {
   }
 }
 
+// 投稿単体では部名と「あるある」の見出しにしか本文用の書体を使わない。
+const heading = CLUBS.map((c) => c.name).join('') + 'ある' + KLEE_GUIDES;
+const postFont = `${OUT}/klee-post.woff2`;
+execFileSync('python3', ['-I', 'scripts/lib/subset.py', `${OUT}/klee.woff2`, postFont, heading], { input: '[]' });
+console.log(`klee-post.woff2: ${new Set(heading).size}字 / ${(statSync(postFont).size / 1024).toFixed(1)}KB`);
 writeFileSync(`${OUT}/charset.txt`, JSON.stringify({ ...chars, single }, null, 2) + '\n');
 writeFileSync('public/style.css', css);
 writeFileSync('public/index.html', html);

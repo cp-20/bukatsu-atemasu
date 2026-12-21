@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
 import worker, { aggregate } from '../src/worker.js';
 import { makeEnv, plays } from '../scripts/lib/app.mjs';
 import { proposalName } from '../public/names.js';
@@ -66,6 +69,75 @@ const story = 'ユニフォームのポケットから、洗濯後の球が出�
 const write = (n, text = story) => ({ action: 'post', pid: id(n), device: id(n + 100), text });
 const list = async (env, n, device) => (await post(env, { action: 'list', pid: id(n), device })).json();
 const vote = (postId, device, liked = true) => ({ action: 'like', postId, device, liked });
+
+async function sharedHtml(res, font) {
+  const html = await res.text();
+  const src = html.match(/<script type="module" src="([^"]+)"/)[1];
+  assert.ok(res.headers.get('link')?.includes(`<${src}>; rel=preload; as=script; crossorigin`));
+  assert.doesNotMatch(html, /<link rel="stylesheet"/);
+  const css = html.match(/<style>([\s\S]*?)<\/style>/)?.[1];
+  assert.ok(css?.includes('/fonts/' + font + '.woff2?v='), font);
+  for (const selector of ['.post-page h1', '.btn-primary', '.manual-copy', '.privacy summary', 'prefers-reduced-motion']) {
+    assert.ok(css.includes(selector), selector);
+  }
+  assert.ok(!css.includes('.sample-cells') && !css.includes('.guessline'), '投稿ページに出題や判定のCSSを含めない');
+  const hash = createHash('sha256').update(css).digest('base64');
+  const policy = res.headers.get('content-security-policy');
+  assert.ok(policy.includes(`style-src 'self' 'sha256-${hash}';`));
+  assert.doesNotMatch(policy, /unsafe-inline|unsafe-eval/);
+  return html;
+}
+
+test('移行前の票、追加、取り消し、種類の変更と削除後も、いいねの実数と表示が一致する', (t) => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const migrate = (name) => db.exec(readFileSync(new URL(`../migrations/${name}.sql`, import.meta.url), 'utf8'));
+  migrate('0001_init');
+  migrate('0002_community');
+  migrate('0003_late_corrections');
+  db.exec(`INSERT INTO plays(pid, v, answers, n, g1, hit) VALUES ('p', 'v', '[]', 0, 'pc', 1), ('q', 'v', '[]', 0, 'pc', 1);
+    INSERT INTO aruaru(play_id, club, author, body) VALUES (1, 'pc', 'a', 'ひとつめの投稿'), (2, 'pc', 'b', 'ふたつめの投稿');
+    INSERT INTO reactions VALUES (1, 'a', 'like'), (1, 'b', 'like'), (1, 'c', 'report');`);
+  migrate('0004_aruaru_rank');
+  const check = (expected) => assert.deepEqual(db.prepare('SELECT likes FROM aruaru ORDER BY id').all().map((row) => row.likes), expected);
+  check([2, 0]);
+  db.exec("INSERT OR IGNORE INTO reactions VALUES (1, 'a', 'like'), (2, 'b', 'like'), (2, 'c', 'report')");
+  check([2, 1]);
+  db.exec("UPDATE reactions SET kind = 'like' WHERE actor = 'c'");
+  check([3, 2]);
+  db.exec("UPDATE reactions SET post_id = 2 WHERE actor = 'a'");
+  check([2, 3]);
+  db.exec("UPDATE reactions SET kind = 'report' WHERE actor = 'c'; DELETE FROM reactions WHERE actor = 'b'");
+  check([0, 1]);
+  db.exec('DELETE FROM plays WHERE id = 2');
+  check([0]);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM reactions WHERE post_id = 2').get().n, 0);
+});
+
+test('新旧の部活IDをまとめても、一覧は全投稿の再集計や並べ替えをしない', async () => {
+  const env = makeEnv();
+  const { raw, prepare } = env.DB;
+  await send(env, play(1, 'history'));
+  await send(env, play(2, 'takkyu'));
+  raw.exec("INSERT INTO community_clubs(name) VALUES ('クイ研部'), ('コーフボール部')");
+  await send(env, play(3, 'u1'));
+  await send(env, play(4, 'u2'));
+  const queries = [];
+  env.DB.prepare = (sql) => {
+    queries.push(sql);
+    return prepare(sql);
+  };
+  for (const n of [1, 2, 3, 4]) {
+    queries.length = 0;
+    assert.deepEqual(await list(env, n), { items: [], more: false, submitted: false });
+    assert.equal(queries.length, 2);
+    const sql = queries.find((query) => query.includes('ORDER BY likes'));
+    const plan = raw.prepare('EXPLAIN QUERY PLAN ' + sql).all().map((row) => row.detail).join('\n');
+    assert.match(plan, /USING INDEX aruaru_rank/);
+    assert.doesNotMatch(plan, /TEMP B-TREE|SCAN a\b/);
+    assert.doesNotMatch(sql, /count\(/i);
+  }
+});
 
 test('初期候補に加える前のあるあるも、今の部活と同じ一覧に出る', async () => {
   const env = makeEnv();
@@ -157,7 +229,7 @@ test('的中した回だけ匿名で1件投稿できる。部活は記録から�
   assert.ok(!JSON.stringify(others).includes(id(101)));
   assert.ok(!JSON.stringify(others).includes(id(1)));
   assert.ok(!JSON.stringify(await model(env)).includes(story));
-  const shared = await (await call(env, '/aruaru/' + mine.items[0].id)).text();
+  const shared = await sharedHtml(await call(env, '/aruaru/' + mine.items[0].id), 'klee-post');
   assert.ok(shared.includes(story) && shared.includes('卓球部あるある'));
   assert.doesNotMatch(shared, /60選|data-device|data-pid/);
 });
@@ -205,6 +277,7 @@ test('公開を止めた部活では投稿のページも画像も取得でき�
   await send(env, play(1, 'u1'));
   const { item } = await (await post(env, write(1))).json();
   const path = '/aruaru/' + item.id;
+  await sharedHtml(await call(env, path), 'klee');
   assert.equal((await call(env, path + '/og.png')).status, 200);
   env.DB.raw.exec('UPDATE community_clubs SET enabled=0');
   for (const target of [path, path + '/og.png', '/aruaru/888/og.png']) {

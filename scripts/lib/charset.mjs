@@ -4,6 +4,9 @@ import { createHash } from 'node:crypto';
 import { CLUBS, QUESTIONS, plain } from '../../public/data.js';
 import { shareNote } from '../../public/share.js';
 
+// 画素比1の画面で漢字の線を揃えるとき、本文と投稿の見出しが同じ基準になるよう残す字。
+export const KLEE_GUIDES = '現置想進面';
+
 /** コメントは画面に出ないので除く。 */
 export function strip(text) {
   return text
@@ -34,7 +37,7 @@ export function usedChars(root = '.', single = false) {
   const chars = (all) => [...new Set(all)].sort().join('');
   return {
     // 教科書体は「らす」など隣り合う字の間隔を調整する。本文は文ごと同じファイルで組む。
-    klee: chars(print + '現置想THEZOCQSLUox'),
+    klee: chars(print + KLEE_GUIDES + 'THEZOCQSLUox'),
     // 通常の表紙では赤ペンを使わない。判定とひとことは、このファイルだけで全て描けるようにする。
     kurenaido: chars(names + hand + '他来用道'),
     'klee-cover': chars(cover + '時他現道'),

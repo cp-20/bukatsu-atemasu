@@ -1,21 +1,38 @@
 // 一覧にない部活も同じ紙面に描く。描画用の書体とWasmは画像を作るWorkerだけが使う。
+import { Buffer } from 'node:buffer';
+import { inflateSync } from 'node:zlib';
 import stamps from './stamps.json' with { type: 'json' };
 import { CARD, escapeHtml } from './metadata.js';
+import { appendBand, compressTop, png, validTop } from './png.js';
 
 const red = '#c7281e';
-const pens = [
-  'M36.5 10.5C30 17 18 30 10.5 38.2M11 10C18 17.5 30.5 30.5 37.5 37.8',
-  'M23 41.5C13 41.8 6.2 33.5 6.6 23.6 7 13.5 14.5 6.4 24.6 6.6 34.6 6.8 41.8 14.4 41.4 24.4 41 34.2 33.2 41.6 23.6 41.2 21.5 41.1 19.8 40.6 18.4 39.9',
-  'M24.6 7.2C19 17.5 12.8 28.6 7.4 38.6 18.5 38.2 30 38.4 41.2 38.2 35.4 28 29.6 17.4 23.4 6.4',
-];
+const paper = Buffer.from([243, 238, 225, 255]);
+const masthead = `<text x="72" y="86" font-size="34" letter-spacing="1.36">中学の部活、当てます</text>
+  <path d="M72 116h1056v5H72zM72 127h1056v2H72z"/>`;
+const bandY = 530;
+const parts = new Map();
+function part(id) {
+  if (!parts.has(id)) parts.set(id, inflateSync(Buffer.from(stamps[id], 'base64')));
+  return parts.get(id);
+}
 
-function answer(mark, i, marks) {
+// 紙の色を含めて不透明な部品。解答欄は隣のますと2pxの線を共有する。
+function paste(dest, x, y, src, width, height, offset = 0, stride = width) {
+  for (let i = 0; i < height; i++) {
+    const start = (i * stride + offset) * 4;
+    dest.set(src.subarray(start, start + width * 4), ((y + i) * CARD.width + x) * 4);
+  }
+}
+
+function band(marks) {
   const size = marks.length > 18 ? 44 : 56;
-  const inset = (size - 32) / 2 + 1;
-  return `<g transform="translate(${72 + i * size} ${530 + (56 - size) / 2})">
-    <rect x="1" y="1" width="${size}" height="${size}" stroke="#aca89e" stroke-linejoin="miter" stroke-width="2"/>
-    <path d="${pens[mark]}" transform="translate(${inset} ${inset}) scale(.666667)" stroke="${red}" stroke-width="6"/>
-  </g>`;
+  const y = (56 - size) / 2;
+  const pixels = Buffer.alloc(CARD.width * (CARD.height - bandY) * 4, paper);
+  const cells = part(size);
+  for (let i = 0; i < marks.length; i++) {
+    paste(pixels, 72 + i * size, y, cells, size + 2, size + 2, Number(marks[i]) * size, size * 3 + 2);
+  }
+  return pixels;
 }
 
 function verdict(name) {
@@ -30,20 +47,46 @@ function verdict(name) {
     <text x="72" y="490" font-size="46">でしたね</text>`;
 }
 
-export function composeCard(env, url, name, marks) {
-  return render(env, url, name ? ['print', 'hand'] : ['print'], `
-    ${verdict(name)}
-    <image x="880" y="204" width="268" height="268" xlink:href="data:image/png;base64,${name ? stamps.hit : stamps.miss}"/>
-    <g fill="none">${[...marks].map(answer).join('')}</g>`);
+// 初期候補はビルド時、あとから覚えた部名は最初のリクエストで同じ内容を作る。
+export async function renderTop(env, url, name, level) {
+  const faces = ['print'];
+  if (name) faces.push([...name].every((ch) => stamps.chars.includes(ch)) ? 'clubs' : 'hand');
+  const pixels = await render(env, url, faces, masthead + verdict(name), bandY);
+  paste(pixels, 880, 204, part(name ? 'hit' : 'miss'), 268, 268);
+  return compressTop(pixels, level);
+}
+
+async function storedTop(env, url, preset) {
+  const res = await env.ASSETS.fetch(new Request(new URL(`/og/top/${preset}.bin`, url)));
+  if (!res.ok) return;
+  const stored = Buffer.from(await res.arrayBuffer());
+  if (validTop(stored)) return stored;
+}
+
+// 同じ部活の別の回答なら解答欄だけを作る。公開状態は Worker がリクエストごとに確認する。
+const tops = new Map();
+export async function composeCard(env, url, name, marks, preset) {
+  let top = tops.get(name);
+  if (!top) {
+    if (preset) top = await storedTop(env, url, preset);
+    top ??= await renderTop(env, url, name);
+    // 圧縮済みの上半分だけを直近32件まで保つ。投稿や回答は含まない。
+    if (tops.size >= 32) tops.delete(tops.keys().next().value);
+  }
+  tops.delete(name);
+  tops.set(name, top);
+  return appendBand(top, band(marks));
 }
 
 const emoji = /[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}\u20E3]/u;
+let letters, words;
 
 // 1〜5行を試す。単語の途中や句読点の直前を避け、行の長さをそろえる。
 export function layoutPost(text) {
-  const parts = Array.from(new Intl.Segmenter('ja').segment(text));
+  letters ??= new Intl.Segmenter('ja');
+  words ??= new Intl.Segmenter('ja', { granularity: 'word' });
+  const parts = Array.from(letters.segment(text));
   const chars = parts.map((part) => part.segment);
-  const words = new Intl.Segmenter('ja', { granularity: 'word' });
   const breaks = new Set(Array.from(words.segment(text), (part) => part.index));
   const width = [0];
   for (const ch of chars) width.push(width.at(-1) + (emoji.test(ch) ? 1.3 : /^[a-z0-9 ]$/.test(ch) ? 0.67 : 1));
@@ -73,21 +116,43 @@ export function layoutPost(text) {
   return best;
 }
 
-export function composePostCard(env, url, heading, text) {
-  const { lines, size } = layoutPost(text);
+const postY = 240;
+const headings = new Map();
+let blank;
+
+function postTitle(heading) {
   const titleSize = Math.min(64, Math.floor(1040 / [...heading].length));
   const end = 72 + titleSize * [...heading].length;
+  return masthead + `<g font-family="Zen Kurenaido">
+    <text x="72" y="210" font-size="${titleSize}" fill="${red}" stroke="${red}" stroke-width="1.4">${escapeHtml(heading)}</text>
+    <path d="M70 228 Q${end / 2} 232 ${end} 226" fill="none" stroke="${red}" stroke-width="4"/>
+  </g>`;
+}
+
+export async function renderPostTop(env, url, heading, level) {
+  return compressTop(await render(env, url, ['print', 'hand'], postTitle(heading), postY), level);
+}
+
+export async function composePostCard(env, url, heading, text, preset) {
+  const { lines, size } = layoutPost(text);
   const top = 414 - (lines.length - 1) * size * 0.66 + size * 0.36;
   const faces = ['print', 'hand'];
   if (emoji.test(text)) faces.push('emoji');
-  return render(env, url, faces, `
-    <g font-family="Zen Kurenaido">
-      <text x="72" y="210" font-size="${titleSize}" fill="${red}" stroke="${red}" stroke-width="1.4">${escapeHtml(heading)}</text>
-      <path d="M70 228 Q${end / 2} 232 ${end} 226" fill="none" stroke="${red}" stroke-width="4"/>
-      <g font-size="${size}" stroke="#23201b" stroke-width="${size * 0.014}">
-        ${lines.map((line, i) => `<text x="72" y="${top + size * i * 1.32}">${escapeHtml(line)}</text>`).join('')}
-      </g>
-    </g>`);
+  const body = `<g font-family="Zen Kurenaido" font-size="${size}" stroke="#23201b" stroke-width="${size * 0.014}">
+    ${lines.map((line, i) => `<text x="72" y="${top + size * i * 1.32}">${escapeHtml(line)}</text>`).join('')}
+  </g>`;
+  if (preset) {
+    const [title, pixels] = await Promise.all([
+      headings.get(preset) ?? storedTop(env, url, preset + '-post'), render(env, url, faces, body),
+    ]);
+    if (title) {
+      headings.set(preset, title); // 初期候補の見出しだけ。本文は保存しない。
+      // 座標をずらすと文字の縁の丸めが変わる。元の座標で描き、見出しに重ならないときだけつなぐ。
+      blank ??= Buffer.alloc(CARD.width * postY * 4, paper);
+      if (blank.equals(pixels.subarray(0, blank.length))) return appendBand(title, pixels.subarray(blank.length));
+    }
+  }
+  return png(await render(env, url, faces, postTitle(heading) + body));
 }
 
 // 画像用の書体はゲーム本体と分けて必要なときだけ読む。
@@ -101,22 +166,20 @@ async function cardFont(env, url, face) {
   return cardFonts.get(face);
 }
 
-async function render(env, url, faces, content) {
+async function render(env, url, faces, content, height = CARD.height) {
   const [{ Resvg }, ...fonts] = await Promise.all([
     import('@cf-wasm/resvg'), ...faces.map((face) => cardFont(env, url, face)),
   ]);
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${CARD.width}" height="${CARD.height}"
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD.width}" height="${height}"
     font-family="Klee One" fill="#23201b" stroke-linecap="round" stroke-linejoin="round">
     <rect width="100%" height="100%" fill="#f3eee1"/>
-    <text x="72" y="86" font-size="34" letter-spacing="1.36">中学の部活、当てます</text>
-    <path d="M72 116h1056v5H72zM72 127h1056v2H72z"/>
     ${content}
   </svg>`;
   const doc = await Resvg.async(svg, { font: { fontBuffers: fonts, loadSystemFonts: false } });
   let rendered;
   try {
     rendered = doc.render();
-    return rendered.asPng();
+    return rendered.pixels;
   } finally {
     rendered?.free();
     doc.free();

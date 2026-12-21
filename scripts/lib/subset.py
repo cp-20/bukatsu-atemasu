@@ -73,7 +73,9 @@ def cut(src, text, shared=False, body=False):
 
 
 src, dest, text = sys.argv[1:]
-body = cut(src, text, shared=dest.endswith('kurenaido-cover.woff2'), body=Path(dest).name == 'klee.woff2')
+# 投稿の見出しは、配信する本文用の書体から字を絞るだけ。輪郭を再度丸めない。
+shared = dest.endswith(('kurenaido-cover.woff2', 'klee-post.woff2'))
+body = cut(src, text, shared=shared, body=Path(dest).name == 'klee.woff2')
 Path(dest).write_bytes(body)
 names = json.load(sys.stdin)
 if names:

@@ -2,6 +2,10 @@
   "name": "bukatsu-atemasu",
   "private": true,
   "type": "module",
+  "imports": {
+    "#catalog": "./src/catalog.js",
+    "#post-styles": "./scripts/lib/post-styles.mjs"
+  },
   "packageManager": "pnpm@12.11.2",
   "scripts": {
     "dev": "wrangler dev",
@@ -14,6 +18,7 @@
     "shots": "node scripts/shots.mjs",
     "single": "node scripts/build-single.mjs",
     "perf": "node scripts/perf.mjs",
+    "perf:worker": "node scripts/perf-worker.mjs",
     "db:local": "wrangler d1 migrations apply bukatsu-atemasu --local",
     "deploy": "pnpm run check && wrangler deploy"
   },

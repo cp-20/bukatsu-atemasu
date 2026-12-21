@@ -33,6 +33,11 @@ export function decode(file) {
   const pixels = new Uint8Array(stride * height);
   for (let y = 0; y < height; y++) {
     const filter = raw[y * (stride + 1)];
+    if (filter === 0) {
+      const start = y * (stride + 1) + 1;
+      pixels.set(raw.subarray(start, start + stride), y * stride);
+      continue;
+    }
     for (let x = 0; x < stride; x++) {
       const left = x >= channels ? pixels[y * stride + x - channels] : 0;
       const up = y ? pixels[(y - 1) * stride + x] : 0;
@@ -43,13 +48,18 @@ export function decode(file) {
       else if (filter === 2) predicted = up;
       else if (filter === 3) predicted = (left + up) >> 1;
       else if (filter === 4) predicted = paeth(left, up, corner);
-      else if (filter !== 0) throw new Error(`知らないフィルター ${filter}`);
+      else throw new Error(`知らないフィルター ${filter}`);
       pixels[y * stride + x] = (value + predicted) & 0xff;
     }
   }
   if (channels === 3) return { width, height, pixels, chunks: types };
   const rgb = new Uint8Array(width * height * 3);
-  for (let i = 0; i < width * height; i++) rgb.set(pixels.subarray(i * 4, i * 4 + 3), i * 3);
+  // 1200×630 の1枚につき約76万個の subarray を作らず、連続してコピーする。
+  for (let src = 0, dst = 0; src < pixels.length; src += 4) {
+    rgb[dst++] = pixels[src];
+    rgb[dst++] = pixels[src + 1];
+    rgb[dst++] = pixels[src + 2];
+  }
   return { width, height, pixels: rgb, chunks: types };
 }
 

@@ -1,6 +1,7 @@
 // 共有画像に、その人の ○ × △ の並びを書きこむ (src/card.js と Worker の /card/<符号>.png)。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import worker from '../src/worker.js';
 import { CARD } from '../src/metadata.js';
 import { composePostCard, layoutPost } from '../src/card.js';
@@ -17,6 +18,36 @@ const { width } = CARD;
 const bandY = 512, x = 72, y = 530, cell = 56, line = 2;
 const paper = [243, 238, 225], rule = [172, 168, 158], red = [199, 40, 30];
 const pixel = (png, px, py) => [...png.pixels.subarray((py * png.width + px) * 3, (py * png.width + px) * 3 + 3)];
+
+test('圧縮と解答欄の合成を変えても、旧版と全ての画素が一致する', async () => {
+  const env = makeEnv();
+  env.DB.raw.exec("INSERT INTO community_clubs(name) VALUES ('コーフボール部')");
+  const hash = (png) => createHash('sha256').update(decode(png).pixels).digest('hex');
+  for (const [id, marks, expected] of [
+    ['takkyu', '10210011', 'd09531cf782628060eb912c7dee1c46245be9fb52f1dfd70f6340dadeb277361'],
+    ['miss', '01201', '8c273db0dc3dece5923209b318bbd6a15f060bfe25afc9df8c19cb6fe0f4803b'],
+    ['u1', '012'.repeat(7) + '10', '6ca7fd9c626ca17387a2f69ba8dac4b0a41f3f640d42e0ac1435060b3aa38fdb'],
+  ]) assert.equal(hash(await image(env, cardPath(id, marks))), expected);
+  const post = await composePostCard(env, 'https://bukatsu.example/', '卓球部あるある', '球拾いが一番速い🏓😂');
+  assert.equal(hash(post), 'c2117b16d8583d7001f89211f773d6eaeed969507c32c43b997dba375eb3a6f6');
+});
+
+test('画像のHEADは公開状態を調べ、書体を取得せずにGETと同じ配信ヘッダーを返す', async () => {
+  const env = makeEnv();
+  env.DB.raw.exec("INSERT INTO community_clubs(name) VALUES ('コーフボール部')");
+  const path = cardPath('u1', '01021');
+  let reads = 0;
+  const fetch = env.ASSETS.fetch;
+  env.ASSETS.fetch = (req) => { reads++; return fetch(req); };
+  const head = await call(env, path, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(head.body, null);
+  assert.equal(reads, 0);
+  const get = await call(env, path);
+  assert.deepEqual([...head.headers], [...get.headers]);
+  env.DB.raw.exec('UPDATE community_clubs SET enabled=0');
+  assert.equal((await call(env, path, { method: 'HEAD' })).status, 404);
+});
 
 test('あるあるの本文は言葉や句読点の区切りを優先し、全文を5行以内で読める', () => {
   const simple = '実験の準備で放課後が終わる。';

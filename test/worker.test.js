@@ -109,6 +109,29 @@ test('同じ pid で、的中の記録を書きかえられない', async () => 
   assert.equal(rows(env)[0].truth, 'takkyu');
 });
 
+test('的中や未回答の記録では訂正用の更新を準備せず、同じ回答への正解だけを足す', async (t) => {
+  const env = makeEnv();
+  const { raw, prepare } = env.DB;
+  t.after(() => raw.close());
+  const updates = [];
+  env.DB.prepare = (sql) => {
+    if (sql.includes('INSERT INTO plays')) updates.push(/DO\s+UPDATE/i.test(sql));
+    return prepare(sql);
+  };
+  const miss = base({ hit: 0, guesses: ['takkyu', 'tennis'], truth: null });
+  for (const play of [miss, miss, { ...miss, hit: 2, truth: 'tennis' }, base()]) {
+    assert.equal((await post(env, play)).status, 200);
+  }
+  assert.deepEqual(updates, [false, false, false, false]);
+  const correct = { ...miss, truth: 'basket' };
+  await post(env, { ...correct, answers: miss.answers.toReversed() });
+  await post(env, { ...correct, guesses: ['takkyu', 'badminton'] });
+  assert.equal(rows(env)[0].truth, null);
+  await post(env, correct);
+  assert.equal(rows(env)[0].truth, 'basket');
+  assert.equal(rows(env).length, 2);
+});
+
 test('ここにない部活の名前は、入力欄と同じ字数に切る', () => {
   const play = parsePlay(base({ hit: 0, guesses: ['takkyu', 'tennis'], truth: 'other', other: 'あ'.repeat(40) }));
   assert.equal([...play.other].length, data.OTHER_MAX);
@@ -172,6 +195,100 @@ test('記録を数え上げて、推論に混ぜられる形で返す', async ()
   assert.equal(next.n, 45);
   assert.deepEqual(next.responses.joshi, [0, 45]);
   assert.deepEqual(next.mistakes, tally.mistakes);
+});
+
+test('集計済みなら本文を転送しない。公開先の変更時や未集計の記録があるときは読み直す', async () => {
+  const env = makeEnv();
+  const later = Date.now() + 600_000;
+  await post(env, base());
+  assert.equal(await aggregate(env, later), 1);
+  const original = await (await call(env, '/api/model')).text();
+  const { batch, raw } = env.DB;
+  let metadata;
+  env.DB.batch = async (statements) => {
+    const result = await batch(statements);
+    metadata = result[0].results[0];
+    return result;
+  };
+  assert.equal(await aggregate(env, later), 0);
+  assert.ok(!metadata.body.includes('cells'));
+  assert.equal(await (await call(env, '/api/model')).text(), original);
+  raw.exec("INSERT INTO community_clubs(name) VALUES ('コーフボール部')");
+  assert.equal(await aggregate(env, later), 1);
+  assert.equal((await (await call(env, '/api/model')).json()).registry, 'u1');
+  await post(env, base());
+  assert.equal(await aggregate(env, later), 1);
+  assert.ok(metadata.body.includes('cells'));
+  assert.equal((await (await call(env, '/api/model')).json()).n, 2);
+  raw.exec("UPDATE snapshot SET body = '{'");
+  assert.equal((await (await call(env, '/api/model')).json()).n, 0);
+  assert.equal(await aggregate(env, later), 2);
+  assert.equal((await (await call(env, '/api/model')).json()).n, 2);
+});
+
+test('集計中に正解が届いたかの確認は、未入力分の索引だけを調べる', async (t) => {
+  const env = makeEnv();
+  const { raw, prepare } = env.DB;
+  t.after(() => raw.close());
+  await post(env, base({ hit: 0, guesses: ['takkyu', 'tennis'], truth: null }));
+  let plan;
+  env.DB.prepare = (sql) => {
+    if (sql.includes('UPDATE snapshot SET last_play_id')) {
+      plan = raw.prepare('EXPLAIN QUERY PLAN ' + sql).all().map(({ detail }) => detail).join('\n');
+    }
+    return prepare(sql);
+  };
+  assert.equal(await aggregate(env, Date.now() + 600_000), 1);
+  assert.match(plan, /USING (?:COVERING )?INDEX plays_unanswered/);
+});
+
+test('一度に読む2,000件を超えても集計に抜けや重複がなく、最後の外れにも訂正を反映する', async (t) => {
+  const env = makeEnv();
+  const { raw } = env.DB;
+  t.after(() => raw.close());
+  raw.exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 2000)
+    INSERT INTO plays(pid, v, answers, n, g1, truth, hit)
+    SELECT 'game-' || n, 'v', '[["window",1],["joshi",-1]]', 2, 'takkyu', 'takkyu', 1 FROM seq`);
+  const miss = base({ hit: 0, guesses: ['takkyu', 'tennis'], truth: null });
+  await post(env, miss);
+  const later = Date.now() + 600_000;
+  assert.equal(await aggregate(env, later), 2001);
+  assert.equal(await aggregate(env, later), 0);
+  await post(env, { ...miss, truth: 'basket' });
+  assert.equal(await aggregate(env, later), 1, '集計順が最後の1件だけ訂正する');
+  const tally = await (await call(env, '/api/model')).json();
+  assert.equal(tally.n, 2001);
+  assert.equal(tally.hit1, 2000);
+  assert.equal(tally.miss, 1);
+  assert.deepEqual(tally.responses.joshi, [0, 2001]);
+  assert.deepEqual(tally.cells.window, { takkyu: [2000, 0], basket: [1, 0] });
+  assert.deepEqual(tally.mistakes, { takkyu: { basket: 1 }, tennis: { basket: 1 } });
+});
+
+test('新しいプレイがなくても訂正を2,000件ずつ反映し、読み終わったら集計本文を取得しない', async (t) => {
+  const env = makeEnv();
+  const { raw, batch } = env.DB;
+  t.after(() => raw.close());
+  const later = Date.now() + 600_000;
+  raw.exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 2001)
+    INSERT INTO plays(pid, v, answers, n, g1, g2, hit)
+    SELECT 'late-' || n, 'v', '[["window",1],["joshi",-1]]', 2, 'takkyu', 'tennis', 0 FROM seq`);
+  assert.equal(await aggregate(env, later), 2001);
+  raw.exec("UPDATE plays SET truth = 'basket', correction_id = 2002 - id");
+  const cells = [];
+  env.DB.batch = async (statements) => {
+    const result = await batch(statements);
+    cells.push(result[0].results[0].body.includes('cells'));
+    return result;
+  };
+  assert.equal(await aggregate(env, later), 2000);
+  assert.equal(await aggregate(env, later), 1);
+  assert.equal(await aggregate(env, later), 0);
+  assert.deepEqual(cells, [true, true, false]);
+  const tally = await (await call(env, '/api/model')).json();
+  assert.equal(tally.n, 2001);
+  assert.deepEqual(tally.cells.window.basket, [2001, 0]);
+  assert.deepEqual(tally.responses.joshi, [0, 2001]);
 });
 
 test('以前の回答も集計し直し、削除した質問と意味を変えた質問は学習に使わない', async () => {
@@ -282,8 +399,18 @@ test('正解の入力より集計が先に済んだ場合も遭遇回数を増�
   await post(env, miss);
   const later = Date.now() + 900_000;
   await aggregate(env, later);
-  await post(env, { ...miss, truth: 'other', other: '馬術部' });
-  await aggregate(env, later);
+  const { prepare, raw } = env.DB;
+  const correction = { ...miss, truth: 'other', other: '馬術部' };
+  let writes = 0;
+  env.DB.prepare = (sql) => { writes++; return prepare(sql); };
+  await post(env, correction);
+  env.DB.prepare = prepare;
+  assert.equal(writes, 1, '正解を記録するときに訂正番号を付ける');
+  assert.equal(raw.prepare('SELECT last_play_id FROM snapshot').get().last_play_id, 1);
+  assert.equal(rows(env)[0].correction_id, 1);
+  assert.equal(await aggregate(env, later), 1);
+  await post(env, correction);
+  assert.equal(await aggregate(env, later), 0, '再送は集計済みの記録を読み直さない');
   const result = await (await call(env, '/api/model')).json();
   assert.equal(result.n, 1);
   const horse = candidateFor('馬術部').id;
@@ -377,8 +504,8 @@ test('集計の読み取りと保存の間に届いた正解も、次の集計�
   env.DB.prepare = (sql) => {
     const statement = prepare(sql);
     if (sql.includes('FROM plays WHERE id >')) {
-      const read = statement.all;
-      statement.all = async () => {
+      const read = statement.raw;
+      statement.raw = async () => {
         const result = await read();
         env.DB.prepare = prepare;
         assert.equal((await post(env, { ...miss, truth: 'basket' })).status, 200);
@@ -423,12 +550,56 @@ test('10分ごとの実行で数え上げる', async () => {
   assert.equal(await job, 1);
 });
 
+test('表紙の原稿を使い回しても、別のホスト・別の回答・別の配信内容が混ざらない', async () => {
+  const env = makeEnv();
+  const fetch = env.ASSETS.fetch;
+  let reads = 0;
+  env.ASSETS.fetch = (req) => {
+    reads++;
+    if (reads === 1) return new Response('一時停止', { status: 503 });
+    return fetch(req);
+  };
+  assert.equal((await call(env, '/')).status, 503);
+  const first = await (await call(env, '/')).text();
+  assert.match(first, /https:\/\/bukatsu.example\/og\/default.png/);
+  const other = await worker.fetch(new Request('https://other.example/'), env, ctx);
+  assert.match(await other.text(), /https:\/\/other.example\/og\/default.png/);
+  for (const marks of ['01201', '11202']) {
+    const shared = await (await call(env, '/r/' + packShare('pc', marks))).text();
+    assert.ok(shared.includes(`data-marks="${marks}"`));
+  }
+  assert.equal((await call(env, '/r/broken')).status, 404);
+  assert.equal(await (await call(env, '/')).text(), first);
+  assert.equal(reads, 2);
+  const updated = makeEnv({}, (await (await fetch(new Request('https://other.example/'))).text()).replace('<body>', '<body id="new">'));
+  assert.match(await (await call(updated, '/')).text(), /<body id="new">/);
+});
+
+test('追試と訂正に含まれる公開中の部活をまとめて確認し、1つでも非公開なら保存しない', async () => {
+  const env = makeEnv();
+  env.DB.raw.exec("INSERT INTO community_clubs(name) VALUES ('その一部'), ('その二部'), ('その三部')");
+  const { prepare } = env.DB;
+  let lookups = 0;
+  env.DB.prepare = (sql) => {
+    if (sql.includes('community_clubs')) lookups++;
+    return prepare(sql);
+  };
+  const correction = () => base({ guesses: ['u1', 'u2'], truth: 'u3', hit: 0 });
+  assert.equal((await post(env, correction())).status, 200);
+  assert.equal(lookups, 1);
+  env.DB.raw.exec('UPDATE community_clubs SET enabled = 0 WHERE id = 2');
+  assert.equal((await post(env, correction())).status, 400);
+  assert.equal(rows(env).length, 1);
+});
+
 test('表紙の CSS とタップの受け付けは、その本文のハッシュだけを CSP で許可する', async () => {
   const env = makeEnv();
   for (const slug of ['', ...data.CLUBS.map((club) => club.id), 'miss', 'unknown']) {
     const path = slug ? '/r/' + packShare(slug, '01021') : '/';
     const res = await call(env, path);
     const html = await res.text();
+    const app = html.match(/<script type="module" src="(\/app\.js\?v=[a-f0-9]+)"/)[1];
+    assert.equal(res.headers.get('link'), `<${app}>; rel=preload; as=script; crossorigin; fetchpriority=high`);
     const csp = res.headers.get('content-security-policy');
     assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
     assert.match(csp, /default-src 'self';/);
